@@ -58,6 +58,7 @@ function collectImpressions(life,rows,time){
   // own both the impression and the count of confirmed replies.
   const batch=new Map();
   for(const row of rows){
+    if(row.omitMemory)continue;
     if(!/^[1-9]\d{0,15}$/u.test(row.senderId||'')||!Number.isFinite(row.timestamp))continue;
     const text=evidenceText(row.text);
     if(!text||/^(?:收到|哈哈+|好+|谢谢|嗯+|可以|晚安|早安)[！!。\s]*$/u.test(text)||
@@ -123,7 +124,7 @@ function createLifeOrganizer(root, {readEvidence, now=Date.now}) {
       life.processed[row.id] = row.timestamp;
       const text = evidenceText(row.text);
       if (!text) continue;
-      const items = [['memories',!group||row.trustedOwner?memoryFrom(text,group):undefined],['experiences',experienceFrom(text,group,!!row.replyIds?.length)]];
+      const items = [['memories',!row.omitMemory&&(!group||row.trustedOwner)?memoryFrom(text,group):undefined],['experiences',!row.omitExperience?experienceFrom(text,group,!!row.replyIds?.length):undefined]];
       for (const [kind,value] of items) {
         if (!value) continue;
         const id = requestHash([kind,value.key,...(kind==='experiences'?[Math.floor((row.timestamp+28800000)/DAY)]:[])]);

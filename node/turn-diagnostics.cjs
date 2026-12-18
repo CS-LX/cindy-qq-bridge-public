@@ -8,7 +8,7 @@ const {scopeOf} = require('./scoped-state.cjs');
 
 const maxBytes = 768 * 1024;
 const maxAge = 7 * 86400000;
-const stages = new Set(['received','queue','judgment','context','generation','fetch','recovery','delivery','ack','turn','runtime']);
+const stages = new Set(['received','queue','judgment','context','generation','fetch','recovery','delivery','ack','turn','runtime','decision']);
 const statuses = new Set(['ok','pending','timeout','empty','too_large','missing','denied','unsupported','error','invalid','degraded',
   'silent','skipped','unverified','accepted','not_sent','unknown','recovered','exhausted','busy','expired']);
 const reasons = new Set(['IM_OUTPUT_UNAVAILABLE','IM_OUTPUT_MISSING','IM_OUTPUT_INVALID','IM_RUN_FAILED','IM_RUN_CANCELLED','IM_RUN_EXPIRED',
@@ -56,6 +56,8 @@ function createTurnDiagnostics(root,{now=Date.now,byteLimit=maxBytes,rowLimit=16
     if(stored)return /^自定义 #[a-f0-9]{20}$/u.test(value)?value:null;
     return '自定义 #'+hash(value);
   };
+  const decisionOptions=require('../lib/emotion-decisions.cjs');
+  const decisionResults=['applied','invalid','unavailable','unsupported','timeout','busy','unknown','permission_denied','failed','mismatch','duplicate','source_unavailable','revoked'];
   function project(input,{stored=false}={}){
     if(!uuid.test(input.turn)||!stages.has(input.stage)||!statuses.has(input.status))return;
     const item={turn:input.turn,at:stored?bounded(input.at,Number.MAX_SAFE_INTEGER):now(),stage:input.stage,status:input.status};
@@ -74,6 +76,17 @@ function createTurnDiagnostics(root,{now=Date.now,byteLimit=maxBytes,rowLimit=16
       item.route={purpose:route.purpose,requested:route.requested==null?null:label(route.requested),actual:label(route.actual),
         verification:['matched','mismatch','unverified'].includes(route.verification)?route.verification:'unverified',
         source:['run','response'].includes(route.source)?route.source:'none'};
+    }
+    const d=stored?input.decisionEvidence:input.decision;
+    if(d&&['emotion',...Object.keys(decisionOptions.purposes)].includes(d.purpose)){
+      const valid=d.purpose==='participation'?/^(?:skip|r[0-7])$/u.test(d.verdict||''):
+        Object.hasOwn(d.purpose==='emotion'?decisionOptions.choices:decisionOptions.options[d.purpose]??{},d.verdict);
+      item.decisionEvidence={purpose:d.purpose,verdict:valid?d.verdict:null,
+        adopted:['used','blocked'].includes(d.adopted)?d.adopted:'fallback',
+        mode:['native','llm_simulated'].includes(d.mode)?d.mode:'unknown',
+        source:d.source==='decision'?'decision':'fallback',
+        result:decisionResults.includes(d.result)?d.result:'failed',
+        ...(d.receipt?{receipt:{model:safeLabel(d.receipt.model,'model',stored),providerId:safeLabel(d.receipt.providerId,'provider',stored)}}:{})};
     }
     return item;
   }
@@ -97,7 +110,7 @@ function createTurnDiagnostics(root,{now=Date.now,byteLimit=maxBytes,rowLimit=16
     if(buffer.rows.length>rowLimit)buffer.rows.splice(0,buffer.rows.length-rowLimit);
     if(!timer){timer=setTimeout(flush,400);timer.unref?.();}
   }
-  function list({scopes,problem,purpose,turn,offset,limit,onlyRoutes}){
+  function list({scopes,problem,purpose,turn,offset,limit,onlyRoutes,decisionPurpose}){
     load();
     if(!Array.isArray(scopes))return {items:[],incidents:[],recovered:0,failed:0};
     const keys=new Set(scopes.slice(0,160).map(scopeKey));
@@ -124,7 +137,7 @@ function createTurnDiagnostics(root,{now=Date.now,byteLimit=maxBytes,rowLimit=16
       problem==='session'&&/^(?:IM_|TASK_)/u.test(item.reason||'')||
       problem==='error'&&alerts.has(item.status)||
       problem==='media'&&item.stage==='runtime';
-    const selected=rows.filter(item=>match(item)&&(!onlyRoutes||item.route)&&(!purpose||item.route?.purpose===purpose)&&(!turn||item.turn===turn));
+    const selected=rows.filter(item=>match(item)&&(!onlyRoutes||item.route)&&(!purpose||item.route?.purpose===purpose)&&(!turn||item.turn===turn)&&(!decisionPurpose||(decisionPurpose==='all'?item.stage==='decision':item.decisionEvidence?.purpose===decisionPurpose)));
     const start=bounded(offset,1600)??0, count=Math.max(1,bounded(limit,120)??80);
     return {items:selected.slice(start,start+count),nextCursor:start+count<selected.length?String(start+count):null,
       incidents:[...incidents.values()].sort((a,b)=>b.turns.size-a.turns.size).slice(0,5).map(({turns,...issue})=>({...issue,count:turns.size})),

@@ -527,7 +527,7 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
   let connectionConfigured = false;
   let life;
   let closed = false, statePending = false;
-  const inbox = [], knownGroups = new Map(), seen = new Set(), simulatedIds = new Set();
+  const inbox = [], knownGroups = new Map(), seen = new Set(), simulatedIds = new Set(), recalled=new Set();
   const stickerJobs = new Set();
   const inboundLanes = new Map();
   const decoding = new Map();
@@ -586,6 +586,8 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
   const jobs = new JobStore(dataRoot);
   const deepMedia = new DeepMedia(dataRoot,jobs,deepMediaOptions);
   const lifeLedger=new LedgerStore(dataRoot);
+  const history=require('./group-history.cjs').createHistory(dataRoot,{sessions,
+    config:()=>config,self:()=>client.runtime.selfId,events:()=>lifeLedger.load().conversationState?.life?.events??[],tickets:()=>lifeLedger.load().conversationState?.tickets??[]});
   const longText=createLongTextStore(dataRoot);
   const stagedText=new Map();
   const observedFaces=new Set();
@@ -618,12 +620,16 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
       return [{id,senderId,senderName:label,timestamp:event.sourceAt,text:event.text,
         trustedOwner:isOwner&&config.ownerUins.includes(senderId)}];
     });
+    const choices=new Map((conversation?.life?.events??[]).filter(event=>event.id.startsWith(prefix)&&event.organizerSource&&
+      ['selfId','bindingId','botId'].every(key=>event[key]===scope[key])).map(event=>[event.id.slice(prefix.length),event]));
     return [...original,...stored].map(row=>{
+      const preference=choices.get(row.id);
+      const material=preference?.sourceAt===row.timestamp&&preference.organizerSource.senderId===row.senderId?preference.organizerSource:null;
       const key=JSON.stringify([scope.selfId,scope.bindingId,scope.roomKey,'inbound',row.id,0]);
       const receipt=conversation?.deliveries?.[key];
       const replyIds=receipt?.state==='accepted'?(receipt.messageIds??[]).filter(id=>roomRows.some(reply=>
         reply.direction==='out'&&!reply.simulated&&reply.senderId===scope.selfId&&reply.id===id&&reply.replyToId===row.id)):[];
-      return {...row,replyIds};
+      return {...row,replyIds,omitMemory:material?.omitMemory===true,omitExperience:material?.omitExperience===true};
     }).sort((a,b)=>a.timestamp-b.timestamp);
     function matches(row,ref){
       return ref&&(Number.isFinite(ref.sourceAt)?row.timestamp===ref.sourceAt:Math.abs(row.timestamp-ref.at)<=600000);
@@ -651,7 +657,7 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
     },
     findInbound,
     findDecisionInbound(scope, source, senderId) {
-      if (scope.selfId !== client.runtime.selfId || !config.life.enabled) return null;
+      if (scope.selfId !== client.runtime.selfId) return null;
       const room = roomOf(scope.roomKey);
       if (room.roomType === 'group' ? !['mention','smart'].includes(config.groupPolicies[room.id]?.mode) :
           !config.allowOwnerPrivate || !config.ownerUins.includes(senderId)) return null;
@@ -668,7 +674,7 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
   }
   const client = new OneBotClient(root, {dataDir: dataRoot, onState: changed, onMessage: receive,
     onGroups: (rows, reset) => {
-      if (reset) { knownGroups.clear(); seen.clear(); }
+      if (reset) { knownGroups.clear(); seen.clear(); recalled.clear(); }
       for (const row of rows) rememberGroup(qqId(row.group_id), row.group_name);
       changed();
     }});
@@ -825,6 +831,7 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
       if (pokeSources.size>=128) pokeSources.delete(pokeSources.keys().next().value);
       pokeSources.set(event.eventId, {groupId:event.groupId, senderId:event.senderId, selfId:event.selfId, until:Date.now()+60000});
     }
+    if(recalled.has([event.selfId,event.roomKey,event.messageId].join('|')))return;
     const stored = sessions.recordInbound(event);
     const complete = !incomplete(event);
     if (deliver && !event.simulated && complete) observe(stored);
@@ -1184,13 +1191,24 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
   }
 
   function receive(raw, socket) {
+    if(raw.post_type==='notice'&&raw.notice_type==='group_recall'){
+      const groupId=qqId(raw.group_id),selfId=qqId(raw.self_id),id=messageId(raw.message_id);
+      if(groupId&&id&&selfId===client.runtime.selfId&&client.isCurrent(socket)){
+        const roomKey='group:'+groupId;
+        recalled.add([selfId,roomKey,id].join('|'));
+        if(recalled.size>3000)recalled.delete(recalled.values().next().value);
+        sessions.recallGroup(roomKey,id,selfId);
+        for(let n=inbox.length-1;n>=0;n--)if(inbox[n].selfId===selfId&&inbox[n].roomKey===roomKey&&inbox[n].messageId===id)inbox.splice(n,1);
+      }
+      return;
+    }
     if (raw.post_type === 'request') return handleRequest(raw, socket);
     const parsed = parseEvent(raw);
     if (!parsed) return;
     const {event, segments,boundedText} = parsed;
     if (event.messageId) {
       const key = `${event.selfId}|${event.roomKey}|${event.messageId}`;
-      if (seen.has(key)) return;
+      if (seen.has(key)||recalled.has(key)) return;
       seen.add(key);
       if (seen.size > 3000) seen.delete(seen.values().next().value);
       event.key = key;
@@ -1837,6 +1855,12 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
     'sessions/record_out': input => ({message: outRecord(input)}),
     'trace/append': input => ({trace: appendTrace(input)}),
     'trace/list': input => ({traces: sessions.listTraces(input)}),
+    'group_history/observe':input=>{
+      if(Array.isArray(input.sources))sessions.markHistory(input.sources,client.runtime.selfId,roomKey=>
+        typeof roomKey==='string'&&roomKey.startsWith('group:')&&['mention','smart'].includes(config.groupPolicies[roomKey.slice(6)]?.mode));
+      return {ok:true};
+    },
+    'group_history/read':input=>history.read(input),
     'diagnostics/record':input=>{turnDiagnostics.record(input);return {ok:true};},
     'diagnostics/list':input=>turnDiagnostics.list(input),
     'trace/summary': ({windowHours}) => {

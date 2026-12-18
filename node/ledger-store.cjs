@@ -67,7 +67,7 @@ function validateLedger(value) {
         expect(scope.roomKey.startsWith('private:')&&token(proof.sessionId)&&
           (prefix==='attempt'?['unknown','send_only']:['send_only','round_trip']).includes(proof.kind));
       }else{
-        expect(['nativeFace','superFace','longForward','poke','reaction'].includes(prefix)&&proof.kind==='business'&&proof.sessionId===undefined);
+        expect(['nativeFace','superFace','longForward','poke','reaction'].includes(prefix)&&proof.kind==='business'&&(proof.sessionId===undefined||token(proof.sessionId)));
       }
     }
   }
@@ -115,7 +115,8 @@ function validateLedger(value) {
       scopeOf({selfId:event.selfId,bindingId:event.bindingId,botId:event.botId,roomKey:owner[1]});
       if(event.organizerSource!==undefined){
         const {senderId,isOwner,label}=event.organizerSource;
-        shape(event.organizerSource,['senderId','isOwner','label']);
+        shape(event.organizerSource,['senderId','isOwner','label','omitMemory','omitExperience']);
+        for(const key of ['omitMemory','omitExperience'])expect(event.organizerSource[key]===undefined||typeof event.organizerSource[key]==='boolean');
         expect(qqString(senderId)&&typeof isOwner==='boolean'&&millis(event.sourceAt)&&event.text.length<=180&&
           (label===undefined||typeof label==='string'&&label.length<=40)&&
           (!owner[1].startsWith('private:')||owner[1]==='private:'+senderId&&isOwner));

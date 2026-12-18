@@ -357,6 +357,8 @@ export interface LatencyMetrics {
 export interface TraceItem {
   turn?: string;
   status?: string;
+  decisionEvidence?: {purpose:string;verdict:string|null;adopted:'used'|'blocked'|'fallback';
+    source:'decision'|'fallback';mode:string;result:string;receipt?:{model:string|null;providerId:string|null}};
   elapsed?: number;
   attempts?: number;
   pages?: number;
@@ -435,8 +437,8 @@ export interface Page<T> {
 }
 
 export type IntegrationName = 'harness' | 'creative' | 'media' | 'search' | 'schedule' | 'orca' | 'evolution';
-export type Availability = {available:boolean;state?:'supported'|'pending_real_host'|'unavailable';reason?:string;
-  verifiedAt?:number;verification?:'send_only'|'round_trip'|'business';scope?:string;canVerify?:boolean};
+export type Availability = {available:boolean;state?:'supported'|'pending_real_host'|'unavailable'|'needs_config';reason?:string;
+  verifiedAt?:number;verification?:'send_only'|'round_trip'|'business';scope?:string;canVerify?:boolean;verificationState?:'unknown'};
 
 export type EmotionDecisionModel = {model:string;providerId:string};
 export type DecisionDirectory = {status:string;items:Array<EmotionDecisionModel & {

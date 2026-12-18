@@ -5,6 +5,12 @@ import { formatClockTime } from '../lib/format';
 import { MacButton, Pill, SectionTitle } from '../components/ui';
 import { Dropdown } from '../components/Dropdown';
 
+const decisionLabels:Record<string,string>={all:'全部决策',participation:'接话对象',relationship:'称呼尺度',reply:'回复策略',
+  gesture:'表情与反应',memory:'记忆取舍',experience:'经历与日记',care:'主人私聊牵挂',tool:'工具意图',emotion:'情绪'};
+const adviceLabels:Record<string,string>={skip:'不主动接话',neutral:'保持自然距离',familiar:'使用已有普通称呼',
+  answer:'认真回答',banter:'自然接梗',comfort:'先倾听',silent:'保持沉默',none:'不建议',sticker:'搭配图片表情',
+  face:'可用原生表情',like:'点赞',heart:'比心',poke:'回戳',default:'按现有证据规则',omit:'跳过材料',
+  soon:'稍后跟进',tomorrow:'次日跟进',finish:'结束同一事项',repo:'仓库',file:'文件',image:'绘图',song:'音频',search:'公开搜索',other:'其他工具'};
 type Source = 'group' | 'private' | 'runtime';
 type Dashboard = {items:TraceItem[];incidents?:{reason:string;count:number;lastAt:number;turn:string}[];recovered?:number;failed?:number};
 const stageNames:Record<string,string>={received:'接收',queue:'排队',judgment:'判断',context:'构造上下文',generation:'生成',
@@ -38,6 +44,7 @@ export function TraceView({snap}: {snap:AppSnapshot}) {
   const [source, setSource] = useState<Source>('group');
   const [groupId, setGroupId] = useState('');
   const [problem, setProblem] = useState('');
+  const [purpose,setPurpose]=useState('');
   const [reload, setReload] = useState(0);
   const [dashboard,setDashboard] = useState<Dashboard>({items:[]});
   const rows=dashboard.items;
@@ -48,12 +55,12 @@ export function TraceView({snap}: {snap:AppSnapshot}) {
   useEffect(() => {
     let current = true;
     setRows([]); setLoading(true); setFailed(false);
-    rpc<Dashboard>('diagnostics.traces', {source, groupId:source==='group' && groupId || undefined, problem:turn?undefined:problem||undefined, turn:turn||undefined, limit:80})
+    rpc<Dashboard>('diagnostics.traces', {source, groupId:source==='group' && groupId || undefined, problem:turn?undefined:problem||undefined, turn:turn||undefined,decisionPurpose:turn?undefined:purpose||undefined,limit:80})
       .then(data => {if(current)setDashboard({...data,items:data.items??[]});})
       .catch(() => {if(current)setFailed(true);})
       .finally(() => {if(current)setLoading(false);});
     return () => {current=false;};
-  }, [source,groupId,problem,turn,reload]);
+  }, [source,groupId,problem,turn,purpose,reload]);
   return <section className="pb-5 flex flex-col gap-4" aria-label="判定轨迹">
     <SectionTitle title="判定轨迹" />
     <div className="flex flex-wrap items-center gap-2">
@@ -67,6 +74,9 @@ export function TraceView({snap}: {snap:AppSnapshot}) {
         onChange={value=>{setRows([]);setTurn('');setGroupId(value);}} />}
       <Dropdown label="异常类型" value={problem} options={failures.map(([value,label])=>({value,label}))}
         onChange={value=>{setRows([]);setTurn('');setProblem(value);}} />
+      <Dropdown label="决策用途" value={purpose} options={[{value:'',label:'全部阶段'},
+        ...Object.entries(decisionLabels).map(([value,label])=>({value,label}))]}
+        onChange={value=>{setRows([]);setTurn('');setPurpose(value);}} />
       <MacButton size="sm" onClick={()=>setReload(value=>value+1)}>刷新</MacButton>
     </div>
     {turn&&<div className="flex flex-wrap items-center gap-2 text-[12px]">当前轮次 {turn.slice(0,8)}
@@ -90,6 +100,13 @@ export function TraceView({snap}: {snap:AppSnapshot}) {
             {row.groupId&&!groupId&&<span className="text-[var(--c-ink-2)] break-words">{snap.groups.find(group=>group.groupId===row.groupId)?.groupName||row.groupId}</span>}
             <span className="text-[var(--c-ink-2)] ml-auto tabular-nums">{formatClockTime(row.at??row.timestamp)}</span>
           </div>
+          {row.decisionEvidence&&<div className="text-[12px] break-words">
+            <p>{decisionLabels[row.decisionEvidence.purpose]??row.decisionEvidence.purpose} · {row.decisionEvidence.verdict?
+              adviceLabels[row.decisionEvidence.verdict]??(/^r[0-7]$/.test(row.decisionEvidence.verdict)?'选本轮消息 '+(Number(row.decisionEvidence.verdict[1])+1):row.decisionEvidence.verdict):'无可靠建议'}</p>
+            <p>{row.decisionEvidence.adopted==='used'?'已采用':row.decisionEvidence.adopted==='blocked'?'被程序拦截':'按规则回退'}
+              {' · '}{row.decisionEvidence.mode==='native'?'原生决策':row.decisionEvidence.mode==='llm_simulated'?'文本模拟决策':'执行方式未返回'}
+              {' · '}{row.decisionEvidence.receipt?.model??'无型号回执'}</p>
+          </div>}
           {row.reason&&<p className="text-[12px] text-[var(--c-ink-2)] break-words">{clues[row.reason]??row.reason}</p>}
           <div className="text-[12px] flex flex-wrap items-center gap-2">
             {row.elapsed!=null&&<span>{row.elapsed} ms</span>}

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { GroupHistory } from '../components/GroupHistory';
 import {
   AlertCircle,
   Archive,
@@ -393,6 +394,7 @@ export function GroupsView({
 
             <div>
               <GroupRouteDiagnostics key={selectedGroup.groupId} groupId={selectedGroup.groupId} />
+              <GroupHistory key={'history:'+selectedGroup.groupId} group={selectedGroup.groupId} />
             </div>
 
             <div>

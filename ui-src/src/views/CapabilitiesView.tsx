@@ -32,7 +32,8 @@ const integrations = [
 
 const statuses = {
   supported: { label: '已支持', tone: 'green' },
-  pending_real_host: { label: '待实机验证', tone: 'amber' },
+  pending_real_host: { label: '状态未取得', tone: 'neutral' },
+  needs_config: { label: '需配置', tone: 'amber' },
   unavailable: { label: '不可用', tone: 'neutral' },
 } as const;
 
@@ -67,7 +68,7 @@ export function CapabilitiesView({ companion, refresh }: { companion?: Companion
       <div>
         <h2 className="m-0 text-[16px] font-semibold">已支持的能力</h2>
         <p className="mt-1 text-[12px] text-[var(--c-ink-2)]">
-          状态依据当前连接、授权和真实回执。本机回归覆盖单独列出。
+          可用状态按当前环境与配置判断。实测和本机回归分别显示。
         </p>
         <div className="mt-2 flex flex-wrap gap-2">
           <MacButton size="sm" disabled={busy} onClick={()=>void check(false)}>只读自检</MacButton>
@@ -102,8 +103,10 @@ function CapabilityRow({ label, check, status }: { label: string; check: string;
         <h4 className="m-0 text-[13px] font-semibold">{label}</h4>
         <p className="mt-1 text-[12px] leading-snug text-[var(--c-ink-2)]">{status?.reason ?? '当前宿主尚未提供状态说明。'}</p>
         <p className="mt-1 text-[12px] leading-snug text-[var(--c-ink-2)]">本机回归 · {check}</p>
+        {status?.verificationState==='unknown'&&<p className="mt-1 text-[12px]">验证消息送达未知，请在 QQ 核对原消息。</p>}
+        {status?.state==='supported'&&!status.verifiedAt&&status.verificationState!=='unknown'&&<p className="mt-1 text-[12px]">当前范围暂无实测回执</p>}
         {status?.verifiedAt&&<p className="mt-1 text-[12px] leading-snug text-[var(--c-ink-2)]">
-          {status.verification==='send_only'?'已验证发送':status.verification==='round_trip'?'已验证双向回传':'已验证业务回执'}
+          {status.verification==='send_only'?'发送已验证，双向待验证':status.verification==='round_trip'?'已实测双向回传':'已实测 QQ 接口回执'}
           {' · '}{status.scope}{' · '}{new Date(status.verifiedAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})}
         </p>}
       </div>

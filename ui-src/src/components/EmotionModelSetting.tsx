@@ -105,7 +105,7 @@ export function EmotionModelSetting({selected,latest,save}:{
   const status=missing?'所选模型已不在本机目录，可重新选择或清除':
     catalog&&catalog.status!=='available'?directoryMessages[catalog.status]||'目录暂不可用':undefined;
 
-  return <InsetRow label="情感分类模型" description="仅判断定向文本的情绪。清除后沿用原判断。模拟决策可能增加模型用量。">
+  return <InsetRow label="情感分类模型" description="对符合条件的同轮文字合并判断接话、关系、表达、表情、记忆、经历、牵挂和工具意图。清除后沿用原判断。模拟决策可能增加用量。">
     <div className="flex w-full min-w-0 flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
         <MacButton size="sm" disabled={busy} onClick={()=>void load()}>{catalog?'刷新模型目录':'选择情感分类模型'}</MacButton>

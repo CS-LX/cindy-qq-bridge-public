@@ -121,7 +121,7 @@ const BATCH2_METHODS = ['cycle/claim','cycle/finish','cycle/list','diary/read','
   'delivery/reserve','delivery/settle','delivery/dispatch','delivery/list'];
 const BATCH1_METHODS = ['emotion/reserve','emotion/apply','emotion/read','profile/patch','care/put','care/due','care/transition','route/record','route/list'];
 const LIFE_ORGANIZER_METHODS = ['care/list','life/organize','life/organized_read','life/organized_change','life/forget_impression','work/check_source','runtime/check'];
-const QQ_CONVERSATION_METHODS = ['diagnostics/record','diagnostics/list','qq/face_catalog','media/decoder_status','longtext/retain','longtext/save','longtext/read'];
+const QQ_CONVERSATION_METHODS = ['group_history/observe','group_history/read','diagnostics/record','diagnostics/list','qq/face_catalog','media/decoder_status','longtext/retain','longtext/save','longtext/read'];
 const IM_METHODS = ['life.record_public_outcome', 'life/record_public_outcome', 'media/audio_chunk',
   'memory.correct', 'memory.forget', 'memory.timeline', 'memory/context', 'memory/correct', 'memory/forget',
   'memory/timeline', 'memory/upsert', 'onebot/set_token', 'onebot/token_status', 'stickers.set_visibility',

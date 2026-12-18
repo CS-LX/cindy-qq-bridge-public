@@ -48,13 +48,13 @@ test('the harness capability requires matching completed output, beyond an accep
   let valid=false;
   const {harness,capabilities,setRun}=setup(()=>({items:[result({id:valid?outputMessageId:'wrong-message'})]}),
     {run:{...run,status:'running'}});
-  assert.equal(capabilities().harness.state,'pending_real_host');
+  assert.equal(capabilities().harness.state,'supported');
   await harness.submit({id:'preview-work',kind:'work',brief:'本地样例'}, {});
   assert.equal((await harness.inspect(...ids)).status,'running');
-  assert.equal(capabilities().harness.state,'pending_real_host');
+  assert.equal(capabilities().harness.state,'supported');
   setRun(run);
   await assert.rejects(harness.inspect(...ids),invalid);
-  assert.equal(capabilities().harness.state,'pending_real_host');
+  assert.equal(capabilities().harness.state,'supported');
   valid=true;
   assert.equal((await harness.inspect(...ids)).verified,true);
   assert.equal(capabilities().harness.state,'supported');

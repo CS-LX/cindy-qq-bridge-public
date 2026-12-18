@@ -141,6 +141,8 @@ async function fixture(kv = v3(), initialRooms = {}, runtime = mockRuntime, init
       case 'care/list': return {items:data.care&&params.scope.roomKey==='private:1201'?[data.care]:[]};
       case 'care/transition': data.care={...data.care,state:params.to,revision:data.care.revision+1};return {care:data.care};
       case 'route/record': return {stored:true};
+      case 'group_history/observe': return {ok:true};
+      case 'group_history/read': return await data.groupHistory?.(params)??{status:'no_result',items:[]};
       case 'diagnostics/record': return {ok:true};
       case 'diagnostics/list': return {items:data.node('diagnostics/record').filter(row=>params.scopes?.some(scope=>
         typeof scope==='string'?scope===row.scope:scope.roomKey===row.scope?.roomKey&&scope.bindingId===row.scope?.bindingId)),incidents:[]};
@@ -615,7 +617,8 @@ test('manifest declares the companion bridge tools without adding host permissio
   assert.equal(manifest.routineEvents, undefined);
   assert.equal(manifest.imEntrance, true);
   const [tickets, publish, research] = manifest.tools;
-  assert.equal(manifest.tools.length, 9);
+  assert.equal(manifest.tools.length, 10);
+  assert.ok(manifest.tools.some(tool=>tool.name==='qq_group_history'));
   assert.equal(manifest.tools.at(-1).name,'qq_bridge_read');
   assert.equal(manifest.tools[4].name,'qq_preferences_undo');
   assert.equal(manifest.tools[3].name,'qq_companion_preferences');
@@ -1036,20 +1039,23 @@ test('same-sender group mentions from concurrent inbox wakes share one turn and 
   restarted.finish('run-1','NO_REPLY');
 });
 
-test('QQ capability status stays pending until real host evidence and explains unsupported routes',async()=>{
+test('QQ capability readiness and real host evidence are independent and unsupported routes stay unavailable',async()=>{
   const settings=v3({ownerUins:['1201'],allowOwnerPrivate:true,groupPolicies:{1101:{mode:'mention'}}});
   const data=await fixture(settings,{}, {...mockRuntime,selfId:'1301'});
   assert.equal((await data.value('get_state')).companion.integrations.harness.state,'unavailable');
   data.cindy.tasks.cancel=async()=>{};
   const {capabilities,integrations}= (await data.value('get_state')).companion;
   assert.equal(capabilities.oneBotConnection.state,'supported');
-  for(const key of ['ownerPrivate','nativeFace','poke','reaction'])assert.equal(capabilities[key].state,'pending_real_host');
+  for(const key of ['ownerPrivate','nativeFace','poke','reaction']){
+    assert.equal(capabilities[key].state,'supported');
+    assert.equal(capabilities[key].verifiedAt,undefined);
+  }
   assert.equal(capabilities.oneshotRoutes.state,'unavailable');
   for(const key of ['remoteRoutes','imRemoteRoutes']){
     assert.equal(capabilities[key].state,'unavailable');
     assert.ok(capabilities[key].reason);
   }
-  assert.equal(integrations.harness.state,'pending_real_host');
+  assert.equal(integrations.harness.state,'supported');
   for(const key of ['creative','media','search','schedule'])assert.equal(integrations[key].state,'unavailable');
   data.inbound({at:true,groupId:'1101',roomKey:'group:1101',senderId:'1401',text:'群表情'});
   await data.notify('inbox');await eventually(()=>data.runs.get('run-1'));
@@ -1060,8 +1066,9 @@ test('QQ capability status stays pending until real host evidence and explains u
   assert.equal((await data.ui('native.refresh')).ok,false);
   await data.value('native.refresh');
   const next=(await data.value('get_state')).companion.capabilities;
-  assert.equal(next.ownerPrivate.state,'unavailable');
-  assert.equal(next.nativeFace.state,'pending_real_host');
+  assert.equal(next.ownerPrivate.state,'needs_config');
+  assert.equal(next.nativeFace.state,'supported');
+  assert.equal(next.nativeFace.verifiedAt,undefined);
 });
 
 test('owner verification requires explicit one-time consent and distinguishes a send from a business round trip',async()=>{
@@ -4023,25 +4030,22 @@ test('emotion decisions use the local dedicated catalog and a clearable versione
   assert.equal(data.host('decisions').length+reopened.host('decisions').length+again.host('decisions').length,0);
 });
 
-test('emotion decisions run beside replies and apply once to each verified original scope',async()=>{
+test('merged decisions run before replies within the directed budget and apply once to each verified original scope',async()=>{
   const publicText='爱追番的独立游戏作者，言简意赅',secret='原主人的个人资料标记';
   const {data,a,b,enter,quiet}=await nativeMemoryFixture({life:{...defaults.life,enabled:true},globalPersona:publicText,
     systemPrompt:secret,emotionDecisionModel:decisionPick});
   data.decisionCatalog=decisionCatalog;
   data.emotionsEnabled=true;
-  let release;
-  data.decide=req=>new Promise(resolve=>{release=()=>resolve(acceptDecision(req,'hurt'));});
+  data.decide=req=>acceptDecision(req,'hurt');
   data.models.push({reply:true,index:0,confidence:1,mood:'warm'});
   const {event,turn,number}=await enter('小汐，你就是废物');
   assert.ok(turn.context.includes(publicText));
-  assert.equal(data.node('emotion/apply').length,0);
   const request=await eventually(()=>data.host('decisions')[0]);
   assert.deepEqual(Object.keys(request).sort(),['kind','model','providerId','questions','state','type'].sort());
-  assert.deepEqual(request.state,{text:event.text});
+  assert.deepEqual(request.state.messages,[{index:0,speaker:0,directed:true,poke:false,text:event.text}]);
   assert.equal(request.questions.emotion.type,'choice');
   assert.deepEqual([request.model,request.providerId],[decisionPick.model,decisionPick.providerId]);
   await quiet(number);
-  await eventually(()=>release);release();
   const scope={selfId:event.selfId,roomKey:event.roomKey,bindingId:'local-binding',botId:'local-bot'};
   const applied=await eventually(()=>data.node('emotion/apply')[0]);
   assert.equal(applied.event.payload.mood,'hurt');
@@ -4063,7 +4067,7 @@ test('emotion decisions run beside replies and apply once to each verified origi
   await eventually(()=>data.node('emotion/apply').length===2);
   assert.ok(sameNumber.turn.context.includes(publicText));
   assert.doesNotMatch(sameNumber.turn.context,/废物|原主人的个人资料标记/);
-  assert.deepEqual(data.host('decisions')[1].state,{text:'小汐，另一群的当前原文'});
+  assert.equal(data.host('decisions')[1].state.messages[0].text,'小汐，另一群的当前原文');
   assert.doesNotMatch(JSON.stringify(data.host('decisions')),/原主人的个人资料标记|爱追番|local-bot|1301|1401/);
   data.models.push({reply:true,index:0,confidence:1,mood:'neutral'});
   data.inbound({at:true,text:event.text,groupId:a,roomKey:event.roomKey,senderId:event.senderId,
@@ -4072,6 +4076,59 @@ test('emotion decisions run beside replies and apply once to each verified origi
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(data.host('decisions').length,2);
   assert.equal(data.node('emotion/apply').length,2);
+});
+
+test('merged decisions apply independent advice to the real group and owner handling paths',async()=>{
+  const {data,a,owner,enter,quiet,view}=await nativeMemoryFixture({life:{...defaults.life,enabled:true},allowOwnerPrivate:true,emotionDecisionModel:decisionPick});
+  data.decisionCatalog=decisionCatalog;data.emotionsEnabled=true;
+  data.decide=req=>{
+    const choices={participation:'r0',relationship:'neutral',reply:'comfort',gesture:'face',memory:'omit',
+      experience:'omit',care:'tomorrow',emotion:'comfort',tool:'repo'};
+    return {ok:true,...decisionPick,answers:Object.fromEntries(Object.entries(req.questions).map(([key,q])=>[key,{
+      type:'choice',choice:choices[key],probabilities:Object.fromEntries(Object.keys(q.criteria).map(value=>[value,Number(value===choices[key])]))
+    }]))};
+  };
+  const first=await enter('请看仓库里的示例资料',a);
+  assert.equal(view(first.turn).replyStrategy,'先倾听再回应');
+  assert.match(view(first.turn).gestureHint,/原生表情/u);
+  data.finish('run-'+first.number,JSON.stringify({feedback:'核查示例仓库'}));
+  const ticket=await eventually(()=>data.persisted.tickets[0]);
+  assert.equal(ticket.status,'pending_review');
+  assert.equal(ticket.workKind,'repo');
+  assert.equal(data.host('targets.send').length,0);
+  const source=await eventually(()=>data.persisted.life.events?.find(row=>row.id.endsWith(':'+first.event.messageId)));
+  assert.equal(source.organizerSource.omitMemory,true);
+  assert.equal(source.organizerSource.omitExperience,true);
+  const dm=await enter('我要整理设计草稿，明天可以问问我',null,{senderId:owner});
+  data.finish('run-'+dm.number,'NO_REPLY');
+  await eventually(()=>data.traces.some(row=>row.message==='主动沉默'));
+  await eventually(()=>data.node('care/put').length>0);
+  assert.equal(data.node('care/put')[0].care.topic,'我要整理设计草稿');
+  assert.equal(data.node('care/put')[0].care.dueAt-data.now,86400000);
+  assert.equal(data.host('decisions').length,2);
+  const adopted=new Set(data.node('diagnostics/record').filter(row=>row.decision?.adopted==='used').map(row=>row.decision.purpose));
+  for(const purpose of ['participation','relationship','reply','gesture','memory','experience','care','tool'])assert.ok(adopted.has(purpose),purpose);
+});
+
+test('group history tool requires the current paired canonical owner and rechecks authorization before egress',async()=>{
+  const {data,a,owner,enter,quiet}=await nativeMemoryFixture({allowOwnerPrivate:true});
+  assert.equal((await data.tool('qq_group_history',{op:'search',group:a},'local-session','companion')).ok,false);
+  const d=await enter('初始化配对',null,{senderId:owner});
+  await quiet(d.number);
+  data.groupHistory=({scope,query})=>({status:'ok',items:[{scope:scope.roomKey,query:query.op}]});
+  const permitted=await data.tool('qq_group_history',{op:'search',group:a,period:'today'},'local-session','companion');
+  assert.equal(permitted.ok,true,permitted.message);
+  assert.equal(permitted.result.items[0].scope,'group:'+a);
+  for(const [session,kind] of [['manual-owner','chat'],['local-session','im'],['other','companion'],['local-session','plugin_task']]){
+    assert.equal((await data.tool('qq_group_history',{op:'search',group:a},session,kind)).ok,false);
+  }
+  data.groupHistory=async()=>{
+    data.cindy.tasks.listBindings=async()=>[{id:'replacement',botId:'local-bot',ownerPaired:false}];
+    return {status:'ok',items:[{text:'回包前撤权哨兵'}]};
+  };
+  const revoked=await data.tool('qq_group_history',{op:'search',group:a},'local-session','companion');
+  assert.equal(revoked.ok,false);
+  assert.doesNotMatch(JSON.stringify(revoked),/回包前撤权哨兵/u);
 });
 
 test('emotion decisions get bounded, redacted context only from earlier messages in the same room',async()=>{
@@ -4086,7 +4143,7 @@ test('emotion decisions get bounded, redacted context only from earlier messages
   await turn('小汐，另一群的无关线索',b);
   await turn('小汐，刚才那个我们继续聊');
   const {state}=data.host('decisions')[2];
-  assert.equal(state.text,'小汐，刚才那个我们继续聊');
+  assert.equal(state.messages[0].text,'小汐，刚才那个我们继续聊');
   assert.deepEqual(state.recent,[{role:'earlier_message',text:'小汐，今天聊纸轮 [邮箱]'}]);
   assert.doesNotMatch(JSON.stringify(state),/owner@example\.com|无关线索/);
 });
@@ -4107,12 +4164,13 @@ test('emotion decisions fall back once for unknown, denied, stale routes and lat
     data.decide=req=>reply===null?new Promise(resolve=>{late=()=>resolve(acceptDecision(req,'hurt'));}):
       typeof reply==='function'?reply(req):reply;
     data.models.push({reply:true,index:0,confidence:1,mood:'warm'});
-    const {event,number}=await enter('小汐，今天过得怎样');
+    const pending=enter('小汐，今天过得怎样');
+    if(reply===null){await eventually(()=>late);data.advance(875);}
+    const {event,number}=await pending;
     await quiet(number);
-    if(reply===null){await eventually(()=>late);data.advance(4000);}
     await eventually(()=>data.node('emotion/apply').length===1);
     assert.equal((await data.value('get_state')).companion.emotionClassification.status,expected);
-    assert.equal(data.node('emotion/apply')[0].event.payload.mood,'warm');
+    assert.equal(data.node('emotion/apply')[0].event.payload.mood,'neutral');
     late?.();
     data.models.push({reply:true,index:0,confidence:1,mood:'warm'});
     data.inbound({at:true,text:event.text,groupId:event.groupId,roomKey:event.roomKey,senderId:event.senderId,

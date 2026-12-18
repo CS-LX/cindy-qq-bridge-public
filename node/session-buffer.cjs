@@ -181,6 +181,32 @@ class SessionBuffer {
     }
   }
 
+  markHistory(sources,account,allowed) {
+    const rooms=new Map(this.rooms);
+    let changed=false;
+    for(const source of sources.slice(0,32)){
+      const {roomKey,selfId,bindingId,botId,messageId,senderId,at}=source;
+      if(selfId!==account||!allowed(roomKey)||![bindingId,botId].every(s=>typeof s==='string'&&s.length&&s.length<=160))continue;
+      const room=rooms.get(roomKey);
+      const index=room?.messages.findIndex(row=>row.id===messageId&&row.direction==='in'&&!row.simulated&&
+        row.selfId===selfId&&row.senderId===senderId&&row.timestamp===at);
+      if(!(index>=0))continue;
+      const row=room.messages[index];
+      if(row.historyBinding)continue;
+      const messages=room.messages.slice();
+      messages[index]={...row,historyBinding:{bindingId,botId}};
+      rooms.set(roomKey,{...room,messages});changed=true;
+    }
+    if(changed)this.saveRooms(rooms);
+  }
+  recallGroup(roomKey,id,selfId) {
+    const room=this.rooms.get(roomKey);
+    if(!room||!room.messages.some(row=>row.id===id&&row.direction==='in'&&row.selfId===selfId||row.id===id&&row.direction==='out'&&row.senderId===selfId))return;
+    const messages=room.messages.filter(row=>!(row.id===id&&(row.direction==='in'?row.selfId:row.senderId)===selfId))
+      .map(row=>row.replyToId===id&&(row.direction==='in'?row.selfId:row.senderId)===selfId?{...row,quote:undefined}:row);
+    this.saveRooms(new Map(this.rooms).set(roomKey,{...room,messages}));
+  }
+
   recordInbound(event) {
     const {roomKey, senderId, senderName, isOwner, images, links, reactions, quote, replyToId, simulated, timestamp} = event;
     const message = {id: event.messageId || event.eventId, roomKey, direction: 'in', ...(qqId(event.selfId)?{selfId:qqId(event.selfId)}:{}), senderId, senderName, isOwner,
@@ -192,6 +218,8 @@ class SessionBuffer {
         images: Array.isArray(quote.images) ? quote.images.slice(0, 8) : [], ...compactMedia(quote)}} : {}),
       ...(replyToId ? {replyToId} : {}),
       ...(event.at===true&&!simulated?{at:true}:{}),
+      ...(event.mentionIds?.length?{mentionIds:event.mentionIds.filter(qqId).slice(0,8)}:{}),
+      ...(event.memberLabels?.role?{memberRole:event.memberLabels.role}:{}),
       ...(event.hasAttachment===true?{hasAttachment:true}:{}),
       ...(links?.length ? {links: links.slice(0, 3)} : {}), ...(reactions?.length ? {reactions: reactions.slice(0, 100)} : {}),
       ...(simulated ? {simulated: true} : {})};

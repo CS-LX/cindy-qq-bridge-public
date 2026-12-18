@@ -45,6 +45,12 @@ const server = http.createServer(async (req, res) => {
         {turn,at,stage:'context',status:'ok',persona:{configured:true,length:42,version:7}}],
         incidents:[{turn,reason:'IM_OUTPUT_UNAVAILABLE',count:1,lastAt:at}],recovered:1,failed:0};
     }
+    if (action === 'history.read') {
+      const card={ref:'synthetic-ref',time:'样例时间 上海',role:'member',speaker:'样例成员',text:'这条讨论是只读资料',
+        forward:false,reply:{ref:'reply-ref',speaker:'另一成员',text:'引用示例'},mentions:[{label:'伙伴'}],
+        attachments:{images:1,files:0,videos:0,links:[]}};
+      data={items:[card],status:'ok',coverage:{rows:1},...(payload.op==='context'?{anchor:card,participants:['样例成员']}:{} )};
+    }
     if (action === 'routes.list') data={items:[{id:'demo-judge',purpose:'judge',at:Date.now(),requested:null,
       actual:{model:'gpt-4o',providerId:null},verification:'unverified',status:'unverified',latencyMs:983,
       stages:{generation:null},source:'response'}],nextCursor:null};
@@ -203,9 +209,9 @@ async function run() {
         revision: 1,
         capabilities: {
           oneBotConnection: {available:true,state:'supported',reason:'本机回环已返回登录状态。'},
-          ownerPrivate: {available:false,state:'pending_real_host',reason:'等待真实私聊。',canVerify:true},
-          nativeFace: {available:false,state:'pending_real_host',reason:'等待真实 QQ 回执。'},
-          remoteRoutes: {available:true,state:'pending_real_host',reason:'声明可选，等待执行回执。'},
+          ownerPrivate: {available:true,state:'supported',reason:'等待真实私聊。',canVerify:true},
+          nativeFace: {available:true,state:'supported',reason:'等待真实 QQ 回执。'},
+          remoteRoutes: {available:true,state:'supported',reason:'声明可选，等待执行回执。'},
           oneshotRoutes: {available:false,state:'unavailable',reason:'宿主没有单次选模接口。'},
         },
         integrations: {orca:{available:false,state:'unavailable',reason:'宿主没有 Orca 适配器。'}},
@@ -226,8 +232,8 @@ async function run() {
       assert.equal(await evaluate("document.querySelectorAll('main li').length"),19);
       const row = label => `[...document.querySelectorAll('main li')].find(el=>el.querySelector('h4').textContent===${JSON.stringify(label)}).innerText`;
       assert.match(await evaluate(row('OneBot 连接与登录')),/已支持/u);
-      assert.match(await evaluate(row('QQ 自带表情')),/等待真实 QQ 回执。\s+本机回归.*\s+待实机验证/u);
-      assert.match(await evaluate(row('普通任务跨设备路由')),/待实机验证/u);
+      assert.match(await evaluate(row('QQ 自带表情')),/等待真实 QQ 回执。\s+本机回归[\s\S]*暂无实测回执[\s\S]*已支持/u);
+      assert.match(await evaluate(row('普通任务跨设备路由')),/已支持/u);
       assert.match(await evaluate(row('QQ 会话跨设备路由')),/尚未提供状态说明/u);
       assert.match(await evaluate(row('快问快答单次选模')),/不可用/u);
       assert.match(await evaluate(row('Orca 调度')),/宿主没有 Orca 适配器。/u);
@@ -276,6 +282,16 @@ async function run() {
       await click('读取');
       await until(()=>actions.some(row=>row.action==='routes.list'&&row.payload.purpose==='judge'),'read judge route');
       await until(()=>evaluate("document.querySelector('main').innerText.includes('来源未返回')"),'unverified model provider');
+      assert.ok(await evaluate("document.documentElement.scrollWidth<=innerWidth"));
+      await click('打开群聊历史');
+      await open('历史时间范围');
+      assert.ok(await fits());
+      await evaluate(option('最近七天')+'.click()');
+      await click('查原话');
+      await until(()=>evaluate("document.querySelector('main').innerText.includes('引用示例')"),'history card');
+      await click('看前后文');
+      await until(()=>actions.some(row=>row.action==='history.read'&&row.payload.op==='context'),'history ref');
+      await until(()=>evaluate("document.querySelector('main').innerText.includes('围绕 样例成员')"),'history context');
       assert.ok(await evaluate("document.documentElement.scrollWidth<=innerWidth"));
       await click('设置');
       await until(()=>evaluate('!!'+button('选择情感分类模型')),'settings');
