@@ -1,4 +1,4 @@
-import{c as O,x as E,j as e,y as U,r as s,w as T,h as p,u as z,P as L,S as Q,L as P,I as d,d as V,K as W,g as A,k as F,C as H,M as v,a as D,W as K,R as G,A as $}from"./AboutOpenSource-BXHAif_8.js";/**
+import{c as O,x as E,j as e,y as U,r as s,w as T,h as p,u as z,P as L,S as Q,L as P,I as d,d as V,K as W,g as A,k as F,C as H,M as v,a as D,W as K,R as G,A as $}from"./AboutOpenSource-DvKfKRm2.js";/**
  * @license lucide-react v0.511.0 - ISC
  *
  * This source code is licensed under the ISC license.

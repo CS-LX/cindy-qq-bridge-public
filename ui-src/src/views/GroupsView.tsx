@@ -30,6 +30,7 @@ interface GroupsViewProps {
 
 function GroupRouteDiagnostics({groupId}: {groupId: string}) {
   const [page, setPage] = useState<Page<RouteObservation> | null>(null);
+  const [purpose,setPurpose]=useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const generation = useRef(0);
@@ -39,7 +40,7 @@ function GroupRouteDiagnostics({groupId}: {groupId: string}) {
     setLoading(true);
     setError('');
     try {
-      const next = await rpc<Page<RouteObservation>>('routes.list', {groupId, limit:10, ...(cursor ? {cursor} : {})});
+      const next = await rpc<Page<RouteObservation>>('routes.list', {groupId, purpose:purpose||undefined, limit:10, ...(cursor ? {cursor} : {})});
       if (request !== generation.current) return;
       setPage(previous => cursor && previous ? {...next,items:[...previous.items,...next.items]} : next);
     } catch (error) {
@@ -49,16 +50,31 @@ function GroupRouteDiagnostics({groupId}: {groupId: string}) {
     }
   }
   return <div className="mac-inset-group">
-    <InsetRow label="本群路由诊断" description="查看模型实际回执与请求路由是否一致">
-      <MacButton size="sm" disabled={loading} onClick={() => void fetchRoutes()}>读取</MacButton>
+    <InsetRow label="本群路由诊断" description="查看本群的请求、宿主回执及各阶段时间">
+      <div className="flex min-w-0 flex-wrap gap-2">
+        <Dropdown label="路由用途" value={purpose} options={[{value:'',label:'所有用途'},{value:'group',label:'正式聊天'},
+          {value:'judge',label:'插话与社交判断'}]} onChange={value=>{generation.current++;setLoading(false);setPage(null);setPurpose(value);}} />
+        <MacButton size="sm" disabled={loading} onClick={() => void fetchRoutes()}>读取</MacButton>
+      </div>
     </InsetRow>
     {error && <p role="alert" className="p-3 text-[12px]">{error}</p>}
     {page && !page.items.length && <p className="p-3 text-[12px]">本群暂无路由回执</p>}
     {page?.items.map(row => (
-      <InsetRow key={row.id} label={row.actual.model ?? '型号未知'}
-        description={`${row.actual.providerId ? '来源已记录' : '来源未知'} · ${formatRelativeTime(row.at)} · ${row.latencyMs} ms`}>
-        <span className="text-[12px]">{row.verification === 'matched' ? '路由一致' : row.verification === 'mismatch' ? '路由不一致' : '未验证'}{row.status === 'ok' ? '' : ` · ${row.status}`}</span>
-      </InsetRow>
+      <div key={row.id} className="px-3 py-2 text-[12px] border-t border-[var(--c-hairline)]">
+        <p className="font-semibold">{row.purpose==='judge'?'插话与社交判断':'正式聊天'} · {formatRelativeTime(row.at)}</p>
+        <dl className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-1">
+          <div className="min-w-0"><dt>请求</dt><dd className="break-words">{!row.requested?'未指定':
+            typeof row.requested==='string'?row.requested:`${row.requested.model??'型号未明确'} · ${row.requested.providerId??'来源未明确'}`}</dd></div>
+          <div className="min-w-0"><dt>实际 · {row.source==='run'?'宿主运行':row.source==='response'?'宿主响应':'无宿主回执'}</dt>
+            <dd className="break-words">{row.actual.model??'型号未返回'} · {row.actual.providerId??'来源未返回'}</dd></div>
+        </dl>
+        <p className="mt-1 break-words">{row.verification==='matched'?'路由一致':row.verification==='mismatch'?'路由不一致':'路由未验证'}
+          {' · '}{({ok:'完成',timeout:'超时',error:'异常',unsupported:'宿主未采用指定路由',unverified:'回执字段不足',degraded:'已降级'})[row.status]}
+          {row.fallbackReason&&' · '+row.fallbackReason}</p>
+        <p className="mt-1 break-words">总耗时 {row.latencyMs==null?'—':row.latencyMs+' ms'} · {([
+          ['queue','排队'],['context','上下文'],['generation','生成'],['fetch','取回'],['delivery','回发']
+        ] as const).map(([phase,label])=>label+' '+(row.stages?.[phase]==null?'—':row.stages[phase]+' ms')).join(' · ')}</p>
+      </div>
     ))}
     {page?.nextCursor && <div className="p-3"><MacButton size="sm" disabled={loading} onClick={() => void fetchRoutes(page.nextCursor!)}>加载更多</MacButton></div>}
   </div>;
@@ -176,9 +192,9 @@ export function GroupsView({
   };
 
   return (
-    <div className="animate-view flex h-full min-h-0 gap-5">
+    <div className="animate-view flex h-full min-h-0 flex-col gap-3 md:flex-row md:gap-5">
       {/* Left Master Group List */}
-      <div className="w-[260px] shrink-0 flex flex-col gap-3 min-h-0">
+      <div className="w-full h-32 shrink-0 flex flex-col gap-3 min-h-0 md:w-[260px] md:h-auto">
         <div className="relative">
           <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--c-ink-3)]" />
           <input

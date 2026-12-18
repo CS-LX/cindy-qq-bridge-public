@@ -121,7 +121,7 @@ const BATCH2_METHODS = ['cycle/claim','cycle/finish','cycle/list','diary/read','
   'delivery/reserve','delivery/settle','delivery/dispatch','delivery/list'];
 const BATCH1_METHODS = ['emotion/reserve','emotion/apply','emotion/read','profile/patch','care/put','care/due','care/transition','route/record','route/list'];
 const LIFE_ORGANIZER_METHODS = ['care/list','life/organize','life/organized_read','life/organized_change','life/forget_impression','work/check_source','runtime/check'];
-const QQ_CONVERSATION_METHODS = ['qq/face_catalog','media/decoder_status','longtext/retain','longtext/save','longtext/read'];
+const QQ_CONVERSATION_METHODS = ['diagnostics/record','diagnostics/list','qq/face_catalog','media/decoder_status','longtext/retain','longtext/save','longtext/read'];
 const IM_METHODS = ['life.record_public_outcome', 'life/record_public_outcome', 'media/audio_chunk',
   'memory.correct', 'memory.forget', 'memory.timeline', 'memory/context', 'memory/correct', 'memory/forget',
   'memory/timeline', 'memory/upsert', 'onebot/set_token', 'onebot/token_status', 'stickers.set_visibility',
@@ -1262,7 +1262,8 @@ test('沙盒写入会话、通知与 inbox，同时限制取件大小并持久�
   assert.equal(restored['sessions/messages']({roomKey: 'group:123'}).messages.length, 3);
   assert.deepEqual(restored['sessions/clear']({roomKey: 'group:123'}), {cleared: true});
   assert.equal(restored['sessions/messages']({roomKey: 'group:123'}).messages.length, 0);
-  assert.ok(restored['trace/list']({roomKey: 'group:123', kind: 'outbound'}).traces.length);
+  assert.deepEqual(restored['trace/list']({roomKey: 'group:123', kind: 'outbound'}).traces,[]);
+  assert.equal(fs.existsSync(path.join(dataDir,'traces.jsonl')),false);
   assert.deepEqual(fs.readdirSync(dataDir).filter(file => file.endsWith('.tmp')), []);
 });
 
@@ -1929,7 +1930,8 @@ test('react 调用 OneBot、隔离会话、移除贴表情并持久化模拟和�
   const rows = restored['sessions/messages']({roomKey: 'group:123'}).messages;
   assert.deepEqual(rows.map(row => row.reactions.map(({emojiId, bySelf}) => [emojiId, bySelf])), [[['77', true]], [['89', true]]]);
   assert.ok(rows.every(row => Number.isFinite(row.reactions[0].timestamp)));
-  const traces = restored['trace/list']({kind: 'outbound'}).traces;
+  assert.deepEqual(restored['trace/list']({kind:'outbound'}).traces,[]);
+  const traces = methods['trace/list']({kind: 'outbound'}).traces;
   assert.equal(traces.length, 5);
   assert.ok(traces.every(trace => trace.stage === 'onebot_react' && trace.meta.messageId && trace.meta.emojiId));
   assert.equal(traces[0].simulated, true);
@@ -2472,7 +2474,7 @@ test('json 与 ark 卡片消息段安全解析出可读摘要、群号与降级�
   assert.ok(events[4].text.length <= 330);
 });
 
-test('合并转发消息在历史缓冲、trace summary、引用解析与混合文本场景下保留展开正文', async t => {
+test('合并转发消息只在历史和同会话引用保留展开正文，轨迹不记正文', async t => {
   const {worker} = fixture(t);
   const mock = await mockOneBot(t, ({action, params}) => {
     if (action === 'get_forward_msg') {
@@ -2561,8 +2563,8 @@ test('合并转发消息在历史缓冲、trace summary、引用解析与混合�
   assert.equal(byId('404').text, '看看失败\n[合并转发记录（展开失败）]');
 
   const groupInboundTraces = groupHistory.traces.filter(row => row.kind === 'inbound');
-  assert.ok(groupInboundTraces.some(row => row.summary.includes('甲：第一条聊天记录') && row.summary.includes('乙：第二条聊天记录')));
-  assert.ok(groupInboundTraces.some(row => row.summary.includes('看看这个') && row.summary.includes('丙：混合转发正文')));
+  assert.ok(groupInboundTraces.length>=4);
+  assert.ok(groupInboundTraces.every(row=>row.summary==='OneBot 收到消息'));
 
   const cachedReplyEvent = events.find(event => event.messageId === '405');
   assert.match(cachedReplyEvent.quote.text, /甲：第一条聊天记录/);
@@ -2573,7 +2575,8 @@ test('合并转发消息在历史缓冲、trace summary、引用解析与混合�
 
   const dmHistory = methods['sessions/messages']({roomKey: 'private:18', limit: 10});
   assert.equal(dmHistory.messages[0].text, '[合并转发]\n私聊转发者：私聊展开内容');
-  assert.ok(dmHistory.traces.some(row => row.kind === 'inbound' && row.summary.includes('私聊转发者：私聊展开内容')));
+  assert.ok(dmHistory.traces.some(row => row.kind === 'inbound' && row.summary==='OneBot 收到消息'));
+  assert.ok(!JSON.stringify(dmHistory.traces).includes('私聊展开内容'));
 
   const dmPreview = methods['sessions/list']({}).sessions.find(row => row.roomKey === 'private:18');
   assert.match(dmPreview.lastPreview, /私聊转发者：私聊展开内容/);

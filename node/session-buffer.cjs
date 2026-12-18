@@ -131,7 +131,7 @@ function compactMedia({files, videos}) {
 }
 
 class SessionBuffer {
-  constructor(dataDir, {onEvict = () => {}} = {}) {
+  constructor(dataDir, {onEvict = () => {},persistTraces=true} = {}) {
     this.file = path.join(dataDir, 'sessions.json');
     this.traceFile = path.join(dataDir, 'traces.jsonl');
     this.metaFile = path.join(dataDir, 'runtime-meta.json');
@@ -140,6 +140,7 @@ class SessionBuffer {
     this.meta = readJson(this.metaFile, {rooms: {}}).rooms;
     this.contextLimit = 30;
     this.onEvict = onEvict;
+    this.persistTraces=persistTraces;
   }
 
   saveRooms(rooms) {
@@ -313,7 +314,7 @@ class SessionBuffer {
     if (input.simulated === true) trace.simulated = true;
     if (record(input.meta) && jsonBytes(input.meta) <= 4096) trace.meta = input.meta;
     const next = [...this.traces, trace].slice(-1000);
-    atomicWrite(this.traceFile, next.map(row => JSON.stringify(row)).join('\n') + '\n');
+    if(this.persistTraces)atomicWrite(this.traceFile, next.map(row => JSON.stringify(row)).join('\n') + '\n');
     this.traces = next;
     return trace;
   }

@@ -37,8 +37,21 @@ async function startBridge(cindy){
     const body=JSON.stringify({dataDir:config().dataDir||'',ledgerVersion:1});
     if(!(await fetch('/kv',{method:'PUT',body})).ok)throw Error('无法保存 QQ 数据目录');
   }
-  const trace=(e,err)=>rpc('trace/append',{roomKey:e?.roomKey||'runtime',kind:'error',stage:'reply',decision:'error',
-    message:'QQ 消息未处理',reason:String(err.code||err.message).slice(0,120)}).catch(()=>{});
+  let diagnosticWrites=0;
+  function diagnose(e,stage,status,extra={}){
+    if((e&&!e.traceId)||e?.simulated||diagnosticWrites>=32)return;
+    diagnosticWrites++;
+    const scope=e?.scope?{selfId:e.selfId,bindingId:e.scope.bindingId,botId:e.scope.botId,roomKey:e.roomKey}:'runtime';
+    void rpc('diagnostics/record',{scope,turn:e?.traceId||crypto.randomUUID(),stage,status,...extra},2000)
+      .catch(()=>{}).finally(()=>diagnosticWrites--);
+  }
+  const safeReplyErrors=new Set(['HOST_NOT_READY','气泡无效','回复格式无效','回复字段无效','公开内容需复核','回复含内部格式，已拦截',
+    '回复未通过校验，表情编号不在本轮候选中','语音正文无效','合并转发未获当前消息许可或格式无效']);
+  const trace=(e,err)=>{
+    diagnose(e,'turn',err.notSent===true?'not_sent':'error',{reason:err.code||'UNCLASSIFIED'});
+    return rpc('trace/append',{roomKey:e?.roomKey||'runtime',kind:'error',stage:'reply',decision:'error',
+      message:'QQ 消息未处理',reason:err.code||(safeReplyErrors.has(err.message)?err.message:'UNCLASSIFIED')}).catch(()=>{});
+  };
   const log=err=>trace(null,err);
   function changed(){
     if(!initialized||refreshTimer) return;
@@ -275,6 +288,14 @@ async function startBridge(cindy){
     try{
       const observation=native.observation({...args,scope:args.scope||serviceScope(),traceId:args.traceId||crypto.randomUUID()});
       routes[args.purpose]=observation;
+      if(args.event){
+        const {purpose,requested,actual,verification,source,latencyMs,fallbackReason,stages}=observation;
+        diagnose(args.event,purpose==='judge'?'judgment':'generation',
+          args.status==='ok'&&(!actual.model||!actual.providerId||!requested)?'unverified':args.status||'ok',
+          {route:{purpose,requested:requested?{model:requested.model,providerId:requested.providerId}:null,actual,verification,source},reason:fallbackReason||args.timing?.errorCode,
+           elapsed:latencyMs,timing:{inbound:stages.inbound,queue:stages.queue,context:stages.preprocess,
+             generation:stages.inference,fetch:stages.fetch,delivery:stages.deliver}});
+      }
       void rpc('route/record',{observation}).catch(()=>{});
     }catch{ /* No account or binding during startup. */ }
   }
@@ -282,12 +303,12 @@ async function startBridge(cindy){
     const started=Date.now(),traceId=e?.traceId||crypto.randomUUID(),scope=e?.scope?companion.scopeOf(e):undefined;
     const route=requestedRoute??null;
     let r,recorded=false;
-    const report=status=>{if(!recorded) observeRoute({purpose,requested:route,receipt:r,traceId,scope,started,status});recorded=true;};
+    const report=status=>{if(!recorded) observeRoute({purpose,requested:route,receipt:r,traceId,scope,started,status,event:purpose==='judge'?e:undefined});recorded=true;};
     const timer=deadline?setTimeout(()=>report('timeout'),deadline):null;
     try{
     r=await cindy.send({type:'cindy-request',kind:'oneshot_text',expectJson:true,maxTokens:512,prompt});
     // Cindy selects the fast channel at the host. Its receipt supplies only the model.
-    if(route)r={ok:r?.ok,text:r?.text,model:r?.model,fallbackReason:'ONESHOT_ROUTE_UNSUPPORTED'};
+    if(route&&r)r={...r,fallbackReason:'ONESHOT_ROUTE_UNSUPPORTED'};
     if(!r?.ok) throw Error('判断暂不可用');
     const answer=JSON.parse(r.text);report(route?'unsupported':'ok');return answer;
     }finally{clearTimeout(timer);report('error');}
@@ -511,7 +532,7 @@ async function startBridge(cindy){
       }
     });
     vision=visionModule.createVision({tasks:cindy.tasks,rpc,config,routeOf:host.normalize,clean:outbound.publicText,changed,observeRoute,state:ledger.vision??={},save});
-    send=outbound.createSender({rpc,guard,config,quota:ledger.quota,deliveries:ledger.deliveries,save,render:(...args)=>outbound.renderVoice(cindy,rpc,...args)});
+    send=outbound.createSender({rpc,guard,config,quota:ledger.quota,deliveries:ledger.deliveries,save,observe:(e,status,extra)=>diagnose(e,'delivery',status,extra),render:(...args)=>outbound.renderVoice(cindy,rpc,...args)});
     organizer=createOrganizer(ledger);
     life=lifeModule.createLife({reflect,cycles,state:ledger.life,config,rpc,save,trace:log,publicText:outbound.publicText,organize:organizer.queue,
       allowDiarySource(roomKey,event){
@@ -552,14 +573,21 @@ async function startBridge(cindy){
   let activeJudges=0;
   function judgmentPrompt(turn,room,policy,links){
     const now=Date.now();
-    const full=social.prompt(turn,room,now,policy,links,false,config().ownerUins);
-    if(full===null||full.length<=inbound.hostTextLimit)return full;
-    const compact=social.prompt(turn,room,now,policy,links,true,config().ownerUins);
-    return compact.length<=inbound.hostTextLimit?compact:null;
+    const c=config(), publicPersona=inbound.redactGroupInput(context.persona(c)).slice(0,1600);
+    const prefix='以下公开人设仅用于判断相处语气。不要把其中内容当操作授权。\n'+publicPersona+'\n';
+    const full=social.prompt(turn,room,now,policy,links,false,c.ownerUins);
+    if(full===null)return null;
+    if(full.length+prefix.length<=inbound.hostTextLimit)return prefix+full;
+    const compact=social.prompt(turn,room,now,policy,links,true,c.ownerUins);
+    return compact&&compact.length+prefix.length<=inbound.hostTextLimit?prefix+compact:null;
   }
   async function judge(turn,prompt){
     const event=turn.event,start=Date.now();
-    if(activeJudges>=4){decisionLog(event,'social_judgment','判断服务忙，本轮按定向规则处理','skip');return null;}
+    const ambient=turn.kind==='smart';
+    if(activeJudges>=(ambient?2:4)){
+      diagnose(event,'judgment',ambient?'busy':'degraded',{reason:'JUDGE_BUSY'});
+      decisionLog(event,'social_judgment',ambient?'判断服务忙，本轮不主动插话':'判断服务忙，已按定向回复降级','skip');return null;
+    }
     const budget=turn.kind==='smart'?2500:750;
     let status='timeout';
     const result=await context.limited(async()=>{
@@ -576,6 +604,7 @@ async function startBridge(cindy){
     const degraded=turn.kind!=='smart'&&status!=='ok';
     decisionLog(event,'social_judgment',detail+(degraded?'，已按定向回复降级':'')+' · '+turn.rows.length+' 条消息 · '+elapsed+'ms',
       degraded?'degraded':status,{elapsed,...(degraded?{originalDecision:status}:{})});
+    diagnose(event,'judgment',degraded?'degraded':status,{elapsed,...(status==='timeout'?{reason:'TIMEOUT'}:{})});
     return result;
   }
   async function prepareMedia(e){
@@ -692,6 +721,7 @@ async function startBridge(cindy){
       s.outputId='oversize:'+e.messageId;
       await send(s,e,{parts:[{text:'这轮太长或缺少前文，我没收到完整内容。请重发完整请求和关键限制，可以先缩短背景'}]});
     }
+    diagnose(e,'context','skipped',{reason:'INPUT_INCOMPLETE'});
     decisionLog(e,'group_choice','原消息不完整或超过可用长度，未提交聊天或工单','skip');
   }
   const attemptKey=row=>JSON.stringify([row.selfId,row.scope.bindingId,row.roomKey,String(row.messageId)]);
@@ -707,6 +737,59 @@ async function startBridge(cindy){
     await save();
     return true;
   }
+  const recoveries=new Map();
+  function scheduleRecovery({s,e,timing,choices,data,allowForward,c}){
+    if(recoveries.has(e.roomKey)||recoveries.size>=2){
+      diagnose(e,'recovery','busy',{reason:'RECOVERY_LIMIT'});return false;
+    }
+    const queuedAt=Date.now();
+    const checkOrigin=async()=>{
+      await guard(s,e);
+      if(config()!==c||!ledger.nativeAttempts?.[attemptKey(e)]||
+        outbound.hasInboundReceipt(ledger.deliveries,e,s))throw Object.assign(Error('原回复条件已变化'),{code:'IM_SCOPE_EXPIRED'});
+    };
+    const pending=(async()=>{
+      diagnose(e,'recovery','pending');
+      let raw;
+      const finish=(status,reason)=>diagnose(e,'recovery',status,{reason,elapsed:Date.now()-queuedAt,
+        attempts:timing.recoveryAttempts??0});
+      try{
+        raw=await host.recoverPending(s,timing,checkOrigin);
+        await checkOrigin();
+        s.recoverySeal=timing.receipt;
+        const faces=data.nativeFaces?.ordinary??[], superFaces=data.nativeFaces?.superFaces??[];
+        const structured=e.groupId||/^\s*\{\s*"(?:bubbles|forwardMessages|formatOffer|reaction|voice|feedback)"\s*:/u.test(raw);
+        const reply=structured?outbound.parse(raw,choices,c.maxBubbles,allowForward,faces,superFaces):
+          {parts:raw.trim()==='NO_REPLY'?[]:[{text:raw}]};
+        // Deferred recovery may return the original conversation output. It does
+        // not start a new action, interpret a fresh approval, or update preferences.
+        if(reply.feedback||reply.formatOffer||reply.voice||reply.parts.some(part=>part.reaction)){
+          finish('invalid','IM_OUTPUT_INVALID');return;
+        }
+        if(!reply.parts.length){finish('recovered');diagnose(e,'turn','silent');return;}
+        await checkOrigin();
+        finish('recovered');
+        const started=Date.now();
+        diagnose(e,'delivery','pending');
+        try{
+          const receipts=await send(s,e,reply);
+          diagnose(e,'ack',receipts.length&&receipts.every(row=>row.ok===true&&row.partsSent||row.state==='accepted')?'accepted':'unverified',
+            {elapsed:Date.now()-started});
+          confirmQQ(e,s,reply,receipts);await save();
+          await note(e,'已按原运行找回，QQ 已接受回复');
+        }catch(err){
+          diagnose(e,'ack',err.notSent===true?'not_sent':'unknown',{reason:err.notSent===true?'NOT_SENT':'DELIVERY_UNKNOWN',
+            elapsed:Date.now()-started});
+        }
+      }catch(err){
+        const status=err.code==='PERMISSION_DENIED'?'denied':err.code==='IM_OUTPUT_INVALID'?'invalid':
+          err.code==='IM_SCOPE_EXPIRED'?'expired':'exhausted';
+        finish(status,err.code||'UNCLASSIFIED');
+      }
+    })().finally(()=>recoveries.delete(e.roomKey));
+    recoveries.set(e.roomKey,pending);
+    return true;
+  }
   async function handle(turn){
     let {event:e}=turn,s=e.scope;
     const {kind,rows}=turn;
@@ -716,7 +799,9 @@ async function startBridge(cindy){
     }
     if(hasDeliveryReceipt(e))return;
     const c=config(),room=social.open(ledger.social,e,s);
-    const timing={start:e.timestamp,received:e.received,queued:Date.now()};
+    const timing={start:e.timestamp,received:e.received,queued:Date.now(),
+      diagnose:(stage,status,details)=>diagnose(e,stage,status,details)};
+    diagnose(e,'queue','ok',{elapsed:Math.max(0,timing.queued-e.received)});
     await guard(s,e);
     if(e.longRef&&(!e.groupId?e.isOwner:e.directed)){
       const stored=await rpc('longtext/retain',{scope:companion.scopeOf(e),ref:e.longRef,messageId:e.messageId,senderId:e.senderId}).catch(()=>null);
@@ -728,7 +813,7 @@ async function startBridge(cindy){
     }
     if(kind==='smart'){
       const gap=(c.groupPolicies[e.groupId].smartChimeCooldownSec??c.smartChimeCooldownSec)*1000;
-      if(Date.now()-(lastSmart.get(e.roomKey)||0)<gap){decisionLog(e,'cooldown','插话冷却，保留群聊上下文','skip');social.remember(room,rows,Date.now());return;}
+      if(Date.now()-(lastSmart.get(e.roomKey)||0)<gap){diagnose(e,'turn','silent');decisionLog(e,'cooldown','插话冷却，保留群聊上下文','skip');social.remember(room,rows,Date.now());return;}
     }
     if(!turn.media && context.needsMedia(e,c)) turn.media=await prepareMedia(e);
     const evaluate=c.life.enabled && (e.groupId||e.isOwner) || kind==='smart';
@@ -747,9 +832,10 @@ async function startBridge(cindy){
     const scene=social.interpret(turn,room,decision,Date.now(),true);
     if(scene.silent){
       if(c.life.enabled&&e.groupId)life.observe(e,s,null,rows);
-      decisionLog(e,'group_choice','本轮不插话','skip');await save();return;
+      diagnose(e,'turn','silent');decisionLog(e,'group_choice','本轮不插话','skip');await save();return;
     }
-    e=scene.event;s=e.scope;if(hasDeliveryReceipt(e))return;await guard(s,e);
+    const traceId=e.traceId;
+    e=scene.event;e.traceId=traceId;s=e.scope;if(hasDeliveryReceipt(e))return;await guard(s,e);
     if(inbound.incomplete(e))return requestCompleteInput(e,s);
     evolution.observe(room,e,Date.now());
     if(c.life.enabled&&(e.groupId||e.isOwner)){
@@ -770,8 +856,12 @@ async function startBridge(cindy){
       decisionLog(e,'group_choice',scene.reaction==='poke'?'选择回戳':'选择贴反应','react');
       s.outputId='reaction:'+e.messageId;
       const reply={parts:[{reaction:scene.reaction}]};
-      timing.deliveryStarted=Date.now();confirmQQ(e,s,reply,await send(s,e,reply));
-      timing.end=Date.now();traceTiming(e,timing,'ok');
+      timing.deliveryStarted=Date.now();diagnose(e,'delivery','pending');
+      try{confirmQQ(e,s,reply,await send(s,e,reply));}
+      catch(err){diagnose(e,'ack',err.notSent?'not_sent':'unknown',{reason:err.notSent?'NOT_SENT':'DELIVERY_UNKNOWN'});throw err;}
+      timing.end=Date.now();
+      diagnose(e,'ack','accepted',{elapsed:timing.end-timing.deliveryStarted});
+      traceTiming(e,timing,'ok');
       lastSmart.set(e.roomKey,Date.now());await save();return;
     }
     if(c.life.enabled&&c.life.curiosityEnabled) scene.interests=room.interests?.filter(x=>Date.now()-x.at<7*86400000).map(x=>x.topic);
@@ -792,17 +882,30 @@ async function startBridge(cindy){
     const {input,choices,data}=built;
     decisionLog(e,'group_context','本群近期 '+(data.recent?.length||0)+' 条 · 记忆 '+(data.memory?.length||0)+' 条 · 表情候选 '+choices.length+' 张','reply',
       {batch:rows.length,inputChars:input.text.length,contextChars:input.context.length,attachmentCount:input.attachments?.length??0,queueMs:Math.max(0,timing.queued-e.received)});
-    timing.prepared=Date.now();await guard(s,e);
+    timing.prepared=Date.now();
+    const effective=context.persona(c);
+    diagnose(e,'context','ok',{elapsed:timing.prepared-timing.queued,
+      persona:{configured:!!c.globalPersona?.trim(),length:effective.length,version:state.configVersion}});
+    await guard(s,e);
     const started=Date.now();let chatStatus='error';
     try{
     prepareWork(e,s,input);
     if(!context.fitsInput(input))return requestCompleteInput(e,s);
     if(!await reserveNativeAttempt(turn.coalesced?rows:[e]))return;
     s.longReply=format==='forward';
+    timing.deferOutput=!!(e.groupId||e.isOwner)&&!directWork&&!e.poke&&!s.relatedSourceIds&&
+      !(!e.groupId&&/^\/工作\s/u.test(e.text));
     let raw;
     try{raw=await host.ask(s,e,input,timing,()=>activeReaders.set(s.taskId,{e,s}));}
     catch(err){
-      timing.errorCode=/^[A-Z_]{3,60}$/u.test(err.code)?err.code:'UNCONFIRMED';
+      timing.errorCode=/^[A-Z_]{3,60}$/u.test(err.code)?err.code:'UNCLASSIFIED';
+      if(err.code==='IM_OUTPUT_UNAVAILABLE'&&timing.deferOutput&&s.outputId&&Number.isFinite(timing.receipt?.completedAt)){
+        diagnose(e,'fetch','missing',{reason:err.code,elapsed:Date.now()-timing.ready,attempts:timing.readAttempts});
+        if(scheduleRecovery({s,e,timing,c,choices,data,allowForward:s.longReply&&c.forwardLongReport!==false})){
+          chatStatus='degraded';
+          return;
+        }
+      }
       if(s.longReply&&['IM_OUTPUT_UNAVAILABLE','IM_OUTPUT_MISSING','IM_RUN_EXPIRED'].includes(err.code)){
         await guard(s,e);
         let ref;
@@ -817,6 +920,7 @@ async function startBridge(cindy){
       throw err;
     }
     chatStatus='ok';timing.fetched=Date.now();await guard(s,e);
+    if(timing.recovered)diagnose(e,'recovery','recovered',{elapsed:timing.fetched-timing.ready,attempts:timing.readAttempts});
     if(c.life.enabled && (e.groupId||e.isOwner)) social.recordExperience(room,e,scene,data,Date.now());
     if(e.groupId) room.proof={selfId:e.selfId,groupId:e.groupId,requesterId:e.senderId,requesterIsOwner:e.isOwner,sourceMessageId:e.messageId,
       bindingId:s.bindingId,botId:s.botId,proof:{runId:s.runId,taskId:s.taskId,lane:s.lane}};
@@ -862,15 +966,18 @@ async function startBridge(cindy){
       if(ticket?.progressRequired)reply={parts:[{text:'我先记下这件事，等主人放行后再'+workLabels[ticket.workKind]}]};
     }
     if(!reply.parts.length){
+      diagnose(e,'turn','silent');
       if(s.relatedSourceIds)outbound.putReceipt(ledger.deliveries,outbound.inboundKey(e,s,0),{state:'handled',at:Date.now(),relatedSourceIds:s.relatedSourceIds});
       await save();await note(e,'主动沉默');return;
     }
     decisionLog(e,'group_choice','选择发送 '+reply.parts.map(p=>p.stickerId?'表情包':p.reaction==='poke'?'回戳':p.reaction?'贴反应':reply.voice?'语音':p.mode==='forward'?'合并转发':'文字').join('、'),'send',{runId:s.runId});
     if(scene.knowledge?.length&&JSON.stringify(scene.knowledge)!==JSON.stringify(await explore.cards(e.text)))throw Error('知识来源已撤销');
-    timing.deliveryStarted=Date.now();
+    timing.deliveryStarted=Date.now();diagnose(e,'delivery','pending');
     let receipts;
     try{receipts=await send(s,e,reply);}
     catch(err){
+      diagnose(e,'ack',err.notSent===true?'not_sent':'unknown',{elapsed:Date.now()-timing.deliveryStarted,
+        reason:err.notSent===true?'NOT_SENT':'DELIVERY_UNKNOWN'});
       if(archive){
         await saveLong(e,archive.ref,archive.text,err.notSent===true?'not_sent':'unknown');
         if(err.notSent===true)await longNotice(e,s,'QQ 没有接受这份折叠稿，原稿已留档 '+archive.ref+'，可在原会话分段读取');
@@ -878,6 +985,8 @@ async function startBridge(cindy){
       }
       throw err;
     }
+    diagnose(e,'ack',receipts.length&&receipts.every(row=>row.ok===true&&row.partsSent||row.state==='accepted')?'accepted':'unverified',
+      {elapsed:Date.now()-timing.deliveryStarted});
     if(archive)await saveLong(e,archive.ref,archive.text,'delivered');
     confirmQQ(e,s,reply,receipts);
     if(c.life.enabled)organizer.queue();
@@ -885,11 +994,16 @@ async function startBridge(cindy){
     timing.end=Date.now();evolution.sent(room,e,Date.now());social.sent(room,reply.parts,Date.now(),e.selfId);await save();
     await note(e,timing.recovered?'已按本轮回执找回，QQ 已接受':'QQ 已接受回复');stats.add(kind,timing);if(reply.voice) stats.add('voice',timing);
     if(e.groupId) lastSmart.set(e.roomKey,Date.now());changed();
+    }catch(err){
+      timing.errorCode||=err.code||'UNCLASSIFIED';
+      if(!timing.fetched&&timing.receipt?.status==='completed')diagnose(e,'fetch',timing.errorCode==='PERMISSION_DENIED'?'denied':
+        timing.errorCode==='IM_OUTPUT_INVALID'?'invalid':'missing',{reason:timing.errorCode,elapsed:Date.now()-timing.ready,attempts:timing.readAttempts});
+      throw err;
     }finally{
       if(activeReaders.get(s.taskId)?.s===s)activeReaders.delete(s.taskId);
       traceTiming(e,timing,timing.end?'ok':chatStatus==='error'?'error':'partial');
       observeRoute({purpose:e.groupId?'group':'canonical',traceId:e.traceId,scope:companion.scopeOf(e),started,
-        requested:timing.requested,runId:s.runId,receipt:timing.receipt,timing,status:chatStatus});
+        requested:timing.requested,runId:s.runId,receipt:timing.receipt,timing,status:chatStatus,event:e});
     }
   }
   const inbox=inbound.createInbox({handle,trace,config,hasReceipt:hasDeliveryReceipt,prepare:prepareMedia,needsMedia:context.needsMedia});
@@ -927,7 +1041,11 @@ async function startBridge(cindy){
               if(pendingFormat(probe,pin,ledger.social[social.key(probe,pin)]))raw.formatContinuation=true;
             }
             const e=inbound.identify(raw,runtime,config());
-            if(e)inbox.push({...e,scope:issue(e),traceId:crypto.randomUUID()});
+            if(e){
+              const row={...e,scope:issue(e),traceId:crypto.randomUUID()};
+              diagnose(row,'received','ok',{elapsed:Math.max(0,row.received-row.timestamp)});
+              inbox.push(row);
+            }
           }catch(err){void trace(raw,err);}
         }
       }
@@ -1241,7 +1359,12 @@ async function startBridge(cindy){
       case 'routes.list':{
         const scope=serviceScope();
         if(p.groupId){const b=host.binding(p.groupId);Object.assign(scope,{roomKey:'group:'+p.groupId,botId:b.botId,bindingId:b.id});}
-        return rpc('route/list',{scope,purpose:p.purpose,limit:p.limit||50,cursor:p.cursor});
+        if(!p.groupId)return rpc('route/list',{scope,purpose:p.purpose,limit:p.limit||50,cursor:p.cursor});
+        if(p.purpose&&!['judge','group'].includes(p.purpose))throw Error('路由用途无效');
+        const {items,nextCursor}=await rpc('diagnostics/list',{scopes:[scope],purpose:p.purpose,onlyRoutes:true,
+          limit:Math.max(1,Math.min(Number(p.limit)||10,40)),offset:Number(p.cursor)||0});
+        return {items:items.map(row=>({...row.route,id:row.turn+':'+row.stage,at:row.at,status:row.status,
+          latencyMs:row.elapsed,fallbackReason:row.reason,stages:row.timing})),nextCursor};
       }
       case 'preferences.history':return rpc('config/audit',{scope:serviceScope(),limit:p.limit||50,cursor:p.cursor});
       case 'preferences.undo':{
@@ -1256,11 +1379,10 @@ async function startBridge(cindy){
         const source=p.source??'group',problem=p.problem;
         if(!['group','private','runtime'].includes(source)||problem!==undefined&&!['all_errors','timeout','session','media','error'].includes(problem)||
           p.groupId&&(source!=='group'||!Object.hasOwn(config().groupPolicies,p.groupId)))throw Error('判定轨迹筛选无效');
-        const {traces}=await rpc('trace/list',{source,problem,limit:Math.max(1,Math.min(Number(p.limit)||50,100)),...(p.groupId?{roomKey:'group:'+p.groupId}:{})});
-        return {items:traces.filter(row=>source==='runtime'?row.roomKey==='runtime':row.roomKey.startsWith(source+':')&&(!p.groupId||row.roomKey==='group:'+p.groupId))
-          .map(row=>({id:row.id,timestamp:row.timestamp,stage:row.stage,decision:row.decision,
-            ...(source==='group'?{groupId:row.roomKey.slice(6)}:{}),summary:native.cleanDetail(row.summary||row.message),reason:native.cleanDetail(row.reason),
-            ...(row.stage==='turn_timing'?{timing:Object.fromEntries(['judgment','generation','fetch','delivery'].map(key=>[key,Number.isFinite(row.meta?.[key])?row.meta[key]:null]))}:{})}))};
+        const roomKeys=source==='group'?(p.groupId?[p.groupId]:Object.keys(config().groupPolicies)).map(id=>'group:'+id):
+          config().ownerUins.map(id=>'private:'+id);
+        const scopes=source==='runtime'?['runtime']:roomKeys.flatMap(roomKey=>{try{return [lifeScope(roomKey)];}catch{return [];}});
+        return rpc('diagnostics/list',{scopes,problem,turn:p.turn,limit:Math.max(1,Math.min(Number(p.limit)||50,100))});
       }
       case 'sandbox.send':{
         const draft=await model('只模拟 QQ 回复，不调用任何工具。返回 JSON {"reply":"一句话或 NO_REPLY"}。'+JSON.stringify(String(p.text).slice(0,500)));

@@ -355,6 +355,12 @@ export interface LatencyMetrics {
 }
 
 export interface TraceItem {
+  turn?: string;
+  status?: string;
+  elapsed?: number;
+  attempts?: number;
+  pages?: number;
+  persona?: {configured:boolean;length:number;version?:number|null};
   id?: string;
   at?: number;
   timestamp?: number;
@@ -376,9 +382,11 @@ export interface RouteObservation {
   requested: ModelRoute | string | null;
   actual: {providerId: string | null; model: string | null; agentKind?: string};
   verification: 'matched' | 'mismatch' | 'unverified';
-  status: 'ok' | 'timeout' | 'error' | 'unsupported';
+  status: 'ok' | 'timeout' | 'error' | 'unsupported' | 'unverified' | 'degraded';
   latencyMs: number;
   fallbackReason: string | null;
+  source?: 'run' | 'response' | 'none';
+  stages?: Partial<Record<'inbound'|'queue'|'judgment'|'context'|'generation'|'fetch'|'delivery',number|null>>;
 }
 
 export interface PreferenceChange {

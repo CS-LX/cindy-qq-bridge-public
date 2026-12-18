@@ -556,7 +556,8 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
     queueMicrotask(() => { statePending = false; notify('state'); });
   }
 
-  const sessions = new SessionBuffer(dataRoot, {onEvict: rememberMemberSnippet});
+  const sessions = new SessionBuffer(dataRoot, {onEvict: rememberMemberSnippet,persistTraces:false});
+  const turnDiagnostics=require('./turn-diagnostics.cjs').createTurnDiagnostics(dataRoot);
   const approvals = new ApprovalQueue(dataRoot, changed);
   const media = new MediaBridge(dataRoot, root, changed, download, {downloadAttachment, ffmpeg});
   const linkPreview = new LinkPreview();
@@ -680,6 +681,10 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
 
   function appendTrace(trace) {
     const stored = sessions.appendTrace(trace);
+    if(trace.roomKey==='runtime'&&trace.kind==='error'){
+      try{turnDiagnostics.record({scope:'runtime',turn:randomUUID(),stage:'runtime',status:'error',
+        reason:trace.stage==='sticker_vlm'?'MEDIA_DECODER':trace.stage==='life_organize'?'LIFE_ORGANIZE':'UNCLASSIFIED'});}catch{}
+    }
     changed();
     return stored;
   }
@@ -837,7 +842,7 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
       if (recentMedia.size > 40) recentMedia.delete(recentMedia.keys().next().value);
     }
     appendTrace({roomKey: event.roomKey, kind: 'inbound', stage: event.simulated ? 'sandbox_inject' : 'onebot_receive',
-      summary: stored.text, simulated: event.simulated,
+      summary: 'OneBot 收到消息', simulated: event.simulated,
       meta: {eventId: event.eventId, messageId:event.messageId, directed: event.directed, deliveredToBrain:!!deliver, poke:!!event.poke}});
     if (deliver) {
       if (complete) enqueue(event);
@@ -1510,6 +1515,11 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
       markDispatched();
       const observeLateAck = /^send_(?:group|private)_(?:forward_)?msg$/.test(action);
       return client.api(action, {...target, ...params}, timeout, socket, observeLateAck ? decision => {
+        const d=input.diagnostic;
+        if(d?.selfId===selfId&&selfId===client.runtime.selfId){
+          try{turnDiagnostics.record({scope:{selfId,bindingId:d.bindingId,botId:d.botId,roomKey},turn:d.turn,
+            stage:'ack',status:decision==='accepted'?'accepted':'unverified',reason:'ONEBOT_LATE_ACK'});}catch{}
+        }
         appendTrace({roomKey, kind:'outbound', stage:'onebot_late_ack', decision,
           summary:'OneBot 在等待期限后返回同一发送请求的回执。', meta:{action}});
       } : undefined);
@@ -1637,11 +1647,11 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
         if (!summary) summary = '[文件]';
       }
       appendTrace({roomKey, kind: 'outbound', stage: simulated ? 'sandbox_send' : 'onebot_send', decision: 'ok',
-        summary, simulated, meta: {partsSent, ...(forwarded ? {forwarded: true, nodeCount} : {})}});
+        summary:'OneBot 接受消息', simulated, meta: {partsSent, ...(forwarded ? {forwarded: true, nodeCount} : {})}});
     } catch (error) {
       error.rpcData = {...error.rpcData, messageIds, partsSent};
       try { appendTrace({roomKey, kind: 'error', stage: 'onebot_send', decision: 'error', summary: 'QQ 消息发送未完成。',
-        reason: error.message, simulated, meta: {partsSent, ...(error.rpcData.code ? {code:error.rpcData.code} : {})}}); } catch { /* Preserve the original send error. */ }
+        reason: error.rpcData.code||'ONEBOT_SEND_FAILED', simulated, meta: {partsSent, ...(error.rpcData.code ? {code:error.rpcData.code} : {})}}); } catch { /* Preserve the original send error. */ }
       throw error;
     }
     return {ok: true, messageIds, partsSent, ...(forwarded ? {forwarded: true, nodeCount} : {})};
@@ -1827,6 +1837,8 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
     'sessions/record_out': input => ({message: outRecord(input)}),
     'trace/append': input => ({trace: appendTrace(input)}),
     'trace/list': input => ({traces: sessions.listTraces(input)}),
+    'diagnostics/record':input=>{turnDiagnostics.record(input);return {ok:true};},
+    'diagnostics/list':input=>turnDiagnostics.list(input),
     'trace/summary': ({windowHours}) => {
       const hours = limitOf(windowHours, 24, 168) || 1;
       const since = Date.now() - hours * 60 * 60_000;
@@ -2013,7 +2025,8 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
     'care/due': input => companionStore.dueCare(input),
     'care/list':input=>({items:companionStore.listCare({scope:organizedScope(input)})}),
     'care/transition': input => companionStore.transitionCare(input),
-    'route/record': input => companionStore.recordRoute(input),
+    'route/record': input => ['group','canonical','judge'].includes(input.observation?.purpose)
+      ? {stored:false} : companionStore.recordRoute(input),
     'route/list': input => companionStore.listRoutes(input),
     'memory/timeline': input => lifeStore().queryTimeline(input,{
       ...diaryDocs(input.groupId===undefined?input.scope:undefined),bindingScope:input.scope}),
@@ -2228,7 +2241,7 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
   }, 30_000);
   expiry.unref();
   return {rpc, methods, oversized: () => response({id: null, error: {code: -32001, message: 'Worker 请求超过 470 KiB。'}}),
-    close() { closed = true; clearInterval(expiry); deepMedia.close(); audio.close(); client.close(); }};
+    close() { closed = true; turnDiagnostics.close(); clearInterval(expiry); deepMedia.close(); audio.close(); client.close(); }};
 }
 
 function runStdio() {

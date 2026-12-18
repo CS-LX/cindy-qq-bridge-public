@@ -38,6 +38,16 @@ const server = http.createServer(async (req, res) => {
     actions.push({action,payload});
     let data = {items:[]};
     if (action === 'get_state') data = snapshot;
+    if (action === 'diagnostics.traces') {
+      const turn='11111111-1111-4111-8111-111111111111';
+      const at=Date.now();
+      data={items:[{turn,at,stage:'fetch',status:'missing',elapsed:900,attempts:2,reason:'IM_OUTPUT_UNAVAILABLE'},
+        {turn,at,stage:'context',status:'ok',persona:{configured:true,length:42,version:7}}],
+        incidents:[{turn,reason:'IM_OUTPUT_UNAVAILABLE',count:1,lastAt:at}],recovered:1,failed:0};
+    }
+    if (action === 'routes.list') data={items:[{id:'demo-judge',purpose:'judge',at:Date.now(),requested:null,
+      actual:{model:'gpt-4o',providerId:null},verification:'unverified',status:'unverified',latencyMs:983,
+      stages:{generation:null},source:'response'}],nextCursor:null};
     if (action === 'capability.check') data = {connected:true,loggedIn:true};
     if (action === 'capability.verify_owner') {
       assert.equal(payload.confirmed,true);
@@ -254,6 +264,19 @@ async function run() {
       await open('异常类型');
       await key('Escape');
       assert.ok(await evaluate('document.activeElement==='+trigger('异常类型')));
+      await until(()=>evaluate('!!'+button('定位最近一轮')),'local diagnostics');
+      await click('定位最近一轮');
+      await until(()=>actions.some(row=>row.action==='diagnostics.traces'&&!!row.payload.turn),'open diagnostic turn');
+      await until(()=>evaluate("document.querySelector('main').innerText.includes('设置修订 7')"),'version-only persona diagnostic');
+      assert.ok(await evaluate("document.documentElement.scrollWidth<=innerWidth"));
+      await evaluate("[...document.querySelectorAll('[aria-label=\"QQ 通道导航\"] button')].find(b=>b.textContent.trim().startsWith('群聊')).click()");
+      await open('路由用途');
+      assert.ok(await fits());
+      await evaluate(option('插话与社交判断')+'.click()');
+      await click('读取');
+      await until(()=>actions.some(row=>row.action==='routes.list'&&row.payload.purpose==='judge'),'read judge route');
+      await until(()=>evaluate("document.querySelector('main').innerText.includes('来源未返回')"),'unverified model provider');
+      assert.ok(await evaluate("document.documentElement.scrollWidth<=innerWidth"));
       await click('设置');
       await until(()=>evaluate('!!'+button('选择情感分类模型')),'settings');
       const grantSection="document.querySelector('[aria-label=群成员工具授权]')";

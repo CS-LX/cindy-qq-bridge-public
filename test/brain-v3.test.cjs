@@ -141,6 +141,9 @@ async function fixture(kv = v3(), initialRooms = {}, runtime = mockRuntime, init
       case 'care/list': return {items:data.care&&params.scope.roomKey==='private:1201'?[data.care]:[]};
       case 'care/transition': data.care={...data.care,state:params.to,revision:data.care.revision+1};return {care:data.care};
       case 'route/record': return {stored:true};
+      case 'diagnostics/record': return {ok:true};
+      case 'diagnostics/list': return {items:data.node('diagnostics/record').filter(row=>params.scopes?.some(scope=>
+        typeof scope==='string'?scope===row.scope:scope.roomKey===row.scope?.roomKey&&scope.bindingId===row.scope?.bindingId)),incidents:[]};
       case 'config/patch': return configStore.patch(params.expectedConfigVersion, Object.hasOwn(params,'importConfig')?configStore.importSettings(params.importConfig):params.patch,{audit:params.audit});
       case 'config/audit':return configStore.audit(params);
       case 'config/undo':return configStore.undo(params);
@@ -3174,6 +3177,47 @@ test('the group gets pending and approved progress before tool handoff, then the
   assert.equal(data.host('targets.send').length,1);
 });
 
+test('completed missing output releases the room, then recovers only its exact original after pagination',async()=>{
+  const {data,a,enter}=await nativeMemoryFixture({life:lifeOnly({enabled:false}),globalPersona:'只用于公开回复的合成语气'});
+  const original=await enter('初次提问');
+  const first=data.runs.get('run-1');
+  Object.assign(first,{acceptedAt:data.now-100,completedAt:data.now});
+  const priorRead=data.cindy.tasks.readMessages;
+  let visible=false;
+  data.cindy.tasks.readMessages=async request=>{
+    if(visible&&!request.progressForRun&&request.after==='page-two'){
+      return {taskId:original.turn.taskId,items:[{id:'out-run-1',runId:'run-1',createdAt:first.completedAt,
+        role:'assistant',text:'{"bubbles":["取回原答复"]}'}]};
+    }
+    if(request.progressForRun==='run-1'||!request.progressForRun){
+      assert.equal(request.lane.routeKey,'qq:group:'+a);
+      return {items:[{id:'different',role:'assistant',text:'邻轮不能发送'}],...(visible&&!request.progressForRun?{nextCursor:'page-two'}:{})};
+    }
+    return priorRead(request);
+  };
+  data.finish('run-1','');
+  await eventually(()=>data.node('diagnostics/record').some(row=>row.stage==='fetch'&&row.status==='empty'));
+  await eventually(()=>data.timers.some(row=>row.time===data.now+600));
+  data.advance(3300);
+  await eventually(()=>data.node('diagnostics/record').some(row=>row.stage==='recovery'&&row.status==='pending'));
+  const second=await enter('随后一轮',a,{senderId:'1402'});
+  data.finish('run-2','{"bubbles":["随后一轮正常回复"]}');
+  await eventually(()=>data.node('send').length===1);
+  assert.equal(data.node('send')[0].replyToMessageId,second.event.messageId);
+  visible=true;
+  data.advance(600);
+  const sent=await eventually(()=>data.node('send')[1]);
+  assert.equal(sent.replyToMessageId,original.event.messageId);
+  assert.equal(sent.groupId,a);
+  assert.equal(sent.text,'取回原答复');
+  assert.equal(data.host('tasks.send').length,2);
+  const restarted=await fixture(data.kv,{}, {...mockRuntime,selfId:'1301'},data.persisted);
+  restarted.inbound({...original.event,key:undefined});
+  await restarted.notify('inbox');await restarted.tick();
+  assert.equal(restarted.host('tasks.send').length,0);
+  assert.equal(restarted.node('send').length,0);
+});
+
 test('a failed native run and its late output stay unreplayed across concurrent wakes and a restart',async()=>{
   const groupId='1101',runtime={...mockRuntime,selfId:'1301'};
   const cfg=v3({groupPolicies:{[groupId]:{mode:'mention'}},life:lifeOnly({enabled:false})});
@@ -3929,7 +3973,7 @@ test('owner private output survives a concurrent lane refresh failure with the s
   data.cindy.tasks.listLanes=async()=>{listStarted();return new Promise((_,reject)=>{rejectList=reject;});};
   await data.notify('state');data.advance(500);await requested;
   rejectList(Error('temporary lane refresh failure'));
-  await eventually(()=>data.node('trace/append').some(row=>row.reason==='temporary lane refresh failure'));
+  await eventually(()=>data.node('trace/append').some(row=>row.reason==='UNCLASSIFIED'));
   data.finish('run-1','完成时仍绑定原会话');
   const sent=await eventually(()=>data.node('send')[0]);
   assert.equal(sent.userId,'1201');assert.equal(sent.replyToMessageId,event.messageId);
