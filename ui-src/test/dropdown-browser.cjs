@@ -1,0 +1,243 @@
+// Run from the repo root after the UI build: node ui-src/test/dropdown-browser.cjs
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const {spawn} = require('node:child_process');
+const {once} = require('node:events');
+const {setTimeout: delay} = require('node:timers/promises');
+const {pathToFileURL} = require('node:url');
+
+const root = path.resolve(__dirname, '../..');
+const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-dropdown-'));
+const screenshotDir = process.env.QQ_DROPDOWN_SCREENSHOTS;
+const model = '同名模型 · ' + 'VeryLongModelName'.repeat(7);
+const providerA = 'byok-11111111-1111-4111-8111-111111111111';
+const providerB = 'byok-22222222-2222-4222-8222-222222222222';
+const directory = [
+  {name:model, model:'test-model-a', providerId:providerA, mode:'native'},
+  {name:model + ' · ' + providerB, model:'test-model-b', providerId:providerB, mode:'llm_simulated'},
+  ...Array.from({length:32}, (_, n) => ({name:'样例决策模型 '+n, model:'other-'+n, providerId:'xd', mode:'native'})),
+];
+const sourceLabel = '示例供应商';
+let snapshot, available, actions;
+const json = (res, value) => res.writeHead(200, {'Content-Type':'application/json'}).end(JSON.stringify(value));
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://127.0.0.1');
+  if (url.pathname === '/wake') return res.writeHead(200).end();
+  if (url.pathname === '/agent-models') return json(res, {models:[providerA,providerB].map(providerId=>({providerId,providerName:sourceLabel}))});
+  if (url.pathname === '/sim-rpc') {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const {action,payload} = JSON.parse(Buffer.concat(chunks));
+    actions.push({action,payload});
+    let data = {items:[]};
+    if (action === 'get_state') data = snapshot;
+    if (action === 'emotion.models') data = {status:'available',items:available};
+    if (action === 'patch_config') {
+      Object.assign(snapshot.config,payload.patch);
+      snapshot.configVersion++;
+      snapshot.revision++;
+      data = {state:snapshot};
+    }
+    return json(res, {ok:true,data});
+  }
+  if (!/^\/ui\/(?:main-view\.html|assets\/[\w.\-]+)$/u.test(url.pathname)) return res.writeHead(404).end();
+  const file = path.join(root, url.pathname.slice(1));
+  if (!fs.existsSync(file)) return res.writeHead(404).end();
+  const mime = {'.js':'application/javascript','.css':'text/css','.html':'text/html; charset=utf-8'};
+  res.setHeader('Content-Type',mime[path.extname(file)]);
+  fs.createReadStream(file).pipe(res);
+});
+
+async function until(read, label) {
+  for (let i=0; i<160; i++) {
+    try { const value = await read(); if (value) return value; } catch {}
+    await delay(40);
+  }
+  throw new Error('Preview condition not met: '+label);
+}
+
+async function run() {
+  const broadcast = globalThis.BroadcastChannel;
+  globalThis.BroadcastChannel = undefined;
+  globalThis.window = {location:{search:'?preview=1'}};
+  const {rpc} = await import(pathToFileURL(path.join(root,'ui-src/src/lib/bridge.ts')));
+  const seed = await rpc('get_state');
+  globalThis.BroadcastChannel = broadcast;
+  delete globalThis.window;
+  const chromePath = process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe';
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  const chrome = spawn(chromePath, ['--headless=new','--disable-gpu','--disable-extensions','--disable-background-networking',
+    '--no-first-run','--remote-debugging-port=0','--user-data-dir='+profile,'about:blank'], {stdio:'ignore',windowsHide:true});
+  let socket;
+  try {
+    const port = await until(()=>fs.readFileSync(path.join(profile,'DevToolsActivePort'),'utf8').split(/\r?\n/u)[0],'Chrome');
+    const page = await until(async () => (await (await fetch('http://127.0.0.1:'+port+'/json/list')).json())
+      .find(target=>target.type==='page'),'browser target');
+    socket = new WebSocket(page.webSocketDebuggerUrl);
+    await once(socket,'open');
+    let sequence = 0;
+    const pending = new Map();
+    socket.addEventListener('message', event => {
+      const {id,result,error} = JSON.parse(event.data);
+      const request = pending.get(id);
+      if (!request) return;
+      pending.delete(id);
+      if (error) request.reject(new Error(error.message));
+      else request.resolve(result);
+    });
+    const cd = (method,params={}) => new Promise((resolve,reject) => {
+      const id = ++sequence;
+      pending.set(id,{resolve,reject});
+      socket.send(JSON.stringify({id,method,params}));
+    });
+    const evaluate = async (expression) => {
+      const {result,exceptionDetails} = await cd('Runtime.evaluate',{expression,returnByValue:true});
+      if (exceptionDetails) throw new Error(result.description);
+      return result.value;
+    };
+    const button = label => `[...document.querySelectorAll('button')].find(el=>el.textContent.trim()===${JSON.stringify(label)})`;
+    const click = label => evaluate(button(label)+'?.click()');
+    const trigger = label => `document.querySelector('button[aria-label="${label}"]')`;
+    const option = text => `[...document.querySelectorAll('[role="option"]')].find(el=>el.textContent.includes(${JSON.stringify(text)}))`;
+    const key = async name => {
+      await cd('Input.dispatchKeyEvent',{type:'keyDown',key:name});
+      await cd('Input.dispatchKeyEvent',{type:'keyUp',key:name});
+    };
+    const open = async label => {
+      await until(()=>evaluate('!!'+trigger(label)+' && !'+trigger(label)+'.disabled'),label+' enabled');
+      await evaluate(trigger(label)+".scrollIntoView({block:'center'});"+trigger(label)+'.click()');
+      await until(()=>evaluate("!!document.querySelector('[role=listbox]')"),label);
+    };
+    const fits = () => evaluate(`(() => {
+      const m=document.querySelector('.mac-dropdown-menu')?.getBoundingClientRect();
+      return m && m.left>=0 && m.top>=0 && m.right<=innerWidth && m.bottom<=innerHeight &&
+        document.documentElement.scrollWidth<=innerWidth;
+    })()`);
+    const screenshot = async label => {
+      if (!screenshotDir) return;
+      fs.mkdirSync(screenshotDir,{recursive:true});
+      const {data} = await cd('Page.captureScreenshot',{format:'png'});
+      fs.writeFileSync(path.join(screenshotDir,label+'.png'),Buffer.from(data,'base64'));
+    };
+    await cd('Page.enable');
+    await cd('Page.addScriptToEvaluateOnNewDocument',{source:`window.BroadcastChannel=class extends EventTarget{
+      postMessage(message){fetch('/sim-rpc',{method:'POST',body:JSON.stringify(message)}).then(r=>r.json()).then(result=>
+        this.dispatchEvent(new MessageEvent('message',{data:{dir:'brain->ui',reqId:message.reqId,...result}})));}};`});
+    for (const width of [320,880,1440]) for (const theme of ['light','dark']) {
+      snapshot = structuredClone(seed);
+      snapshot.config.emotionDecisionModel = {model:'test-model-a',providerId:providerA};
+      snapshot.companion = {
+        revision: 1,
+        capabilities: {
+          oneBotConnection: {available:true,state:'supported',reason:'本机回环已返回登录状态。'},
+          nativeFace: {available:false,state:'pending_real_host',reason:'等待真实 QQ 回执。'},
+          remoteRoutes: {available:true,state:'pending_real_host',reason:'声明可选，等待执行回执。'},
+          oneshotRoutes: {available:false,state:'unavailable',reason:'宿主没有单次选模接口。'},
+        },
+        integrations: {orca:{available:false,state:'unavailable',reason:'宿主没有 Orca 适配器。'}},
+      };
+      available = [...directory];
+      actions = [];
+      await cd('Emulation.setDeviceMetricsOverride',{width,height:760,deviceScaleFactor:1,mobile:false});
+      await cd('Page.navigate',{url:'http://127.0.0.1:'+server.address().port+'/ui/main-view.html?theme='+theme});
+      await until(()=>evaluate('!!'+button('判定轨迹')),'navigation');
+      await click('工作台');
+      await until(()=>evaluate("document.querySelector('main')?.innerText.includes('伙伴工作台')"),'workbench');
+      assert.ok(await evaluate("!document.querySelector('main').innerText.includes('能力状态')"));
+      await evaluate(button('已支持的能力')+'.focus()');
+      await cd('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13,text:'\r'});
+      await cd('Input.dispatchKeyEvent',{type:'keyUp',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
+      await until(()=>evaluate("document.querySelector('main h2')?.textContent==='已支持的能力'"),'capability tab');
+      assert.equal(await evaluate("document.querySelectorAll('main li').length"),19);
+      const row = label => `[...document.querySelectorAll('main li')].find(el=>el.querySelector('h4').textContent===${JSON.stringify(label)}).innerText`;
+      assert.match(await evaluate(row('OneBot 连接与登录')),/已支持/u);
+      assert.match(await evaluate(row('QQ 自带表情')),/等待真实 QQ 回执。\s+本机回归.*\s+待实机验证/u);
+      assert.match(await evaluate(row('普通任务跨设备路由')),/待实机验证/u);
+      assert.match(await evaluate(row('QQ 会话跨设备路由')),/尚未提供状态说明/u);
+      assert.match(await evaluate(row('快问快答单次选模')),/不可用/u);
+      assert.match(await evaluate(row('Orca 调度')),/宿主没有 Orca 适配器。/u);
+      assert.ok(await evaluate(`document.documentElement.dataset.theme===${JSON.stringify(theme)} &&
+        document.documentElement.scrollWidth<=innerWidth &&
+        [...document.querySelectorAll('main li, [aria-label="QQ 通道导航"] button')].every(el=>{
+          const r=el.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth;
+        })`));
+      if (screenshotDir && (width===320 || width===1440)) {
+        await until(()=>evaluate("getComputedStyle(document.querySelector('main .animate-view')).opacity==='1'"),'capability transition');
+        await screenshot(`capabilities-${theme}-${width}`);
+      }
+      await click('判定轨迹');
+      await until(()=>evaluate('!!'+trigger('消息来源')),'trace');
+      await open('消息来源');
+      assert.ok(await fits());
+      if (width===320) await screenshot(`trace-${theme}-${width}`);
+      await key('ArrowDown');
+      await key('Enter');
+      await until(()=>actions.some(row=>row.action==='diagnostics.traces'&&row.payload.source==='private'),'filter private');
+      assert.ok(await evaluate('document.activeElement==='+trigger('消息来源')));
+      await open('异常类型');
+      await key('Escape');
+      assert.ok(await evaluate('document.activeElement==='+trigger('异常类型')));
+      await click('设置');
+      await until(()=>evaluate('!!'+button('选择情感分类模型')),'settings');
+      await click('选择情感分类模型');
+      await until(()=>evaluate('!!'+trigger('情感分类模型')),'catalog');
+      await open('情感分类模型');
+      assert.ok(await fits());
+      assert.ok(await evaluate(`document.querySelector('.mac-dropdown-menu').parentElement===document.body &&
+        document.querySelector('.mac-dropdown-list').scrollHeight>document.querySelector('.mac-dropdown-list').clientHeight`));
+      assert.ok(await evaluate(`!document.body.innerText.includes('byok-') && !!document.querySelector('.mac-dropdown-list [aria-selected=true] svg')`));
+      assert.ok(await evaluate(`(() => {const row=${trigger('情感分类模型')}.closest('.mac-inset-row');
+        const a=row.firstElementChild.getBoundingClientRect(),b=row.lastElementChild.getBoundingClientRect();
+        return ${width}===320 ? a.bottom<=b.top : a.right<=b.left;})()`));
+      if (width===880) await screenshot(`models-${theme}-${width}`);
+      await cd('Input.insertText',{text:'示例供应商 账号 2'});
+      await until(()=>evaluate('!!'+option('模拟决策')),'provider search');
+      assert.equal(await evaluate("document.querySelectorAll('[role=option]').length"),1);
+      await key('Enter');
+      await evaluate(`[...${trigger('情感分类模型')}.parentElement.querySelectorAll('button')].find(b=>b.textContent==='保存').click()`);
+      await until(()=>snapshot.config.emotionDecisionModel.providerId===providerB,'exact source persisted');
+      await open('情感分类模型');
+      assert.ok(await evaluate(`document.querySelector('.mac-dropdown-list [aria-selected=true]').textContent.includes('模拟决策')`));
+      const verticalGap = await evaluate(`(() => {const a=${trigger('情感分类模型')}.getBoundingClientRect();
+        const m=document.querySelector('.mac-dropdown-menu').getBoundingClientRect();
+        return m.bottom<=a.top ? a.top-m.bottom : m.top-a.bottom;})()`);
+      assert.ok(Math.abs(verticalGap-5)<1);
+      await cd('Input.dispatchMouseEvent',{type:'mousePressed',x:2,y:2,button:'left',clickCount:1});
+      await cd('Input.dispatchMouseEvent',{type:'mouseReleased',x:2,y:2,button:'left',clickCount:1});
+      await until(()=>evaluate("!document.querySelector('[role=listbox]')"),'outside dismissal');
+      available = directory.filter(row=>row.providerId!==providerB);
+      await click('刷新模型目录');
+      await until(()=>evaluate("document.body.innerText.includes('所选模型已不在本机目录')"),'missing model');
+      await open('情感分类模型');
+      assert.ok(await evaluate(option('已不可用')+".getAttribute('aria-disabled')==='true'"));
+      await key('Escape');
+      await click('清除');
+      await until(()=>snapshot.config.emotionDecisionModel===null,'clear');
+      await open('默认图片表情包发送');
+      await evaluate(option('关闭发送')+'.click()');
+      await until(()=>snapshot.config.stickerSendMode==='off','sticker settings');
+      assert.equal(await evaluate("document.querySelectorAll('select').length"),0);
+      assert.ok(await evaluate('document.documentElement.scrollWidth<=innerWidth'));
+      console.log(`${theme} ${width}px capabilities, dropdowns and model save/reopen passed`);
+    }
+    await cd('Page.navigate',{url:'http://127.0.0.1:'+server.address().port+'/ui/main-view.html?theme=dark&tab=capabilities'});
+    await until(()=>evaluate("document.querySelector('main h2')?.textContent==='已支持的能力'"),'capability deep link');
+  } finally {
+    socket?.close();
+    if (chrome.pid && chrome.exitCode===null && chrome.signalCode===null) {
+      const closed = once(chrome,'exit');
+      chrome.kill();
+      await closed.catch(()=>{});
+    }
+  }
+}
+run().catch(error=>{ console.error(error); process.exitCode=1; }).finally(()=>{
+  server.close();
+  if (/^qq-dropdown-[a-zA-Z0-9]+$/.test(path.relative(os.tmpdir(),profile))) {
+    try { fs.rmSync(profile,{recursive:true,force:true}); } catch {}
+  }
+});

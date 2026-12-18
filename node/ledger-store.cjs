@@ -1,0 +1,140 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const {maxInboxRows} = require('../lib/inbound.cjs');
+const {atomicWrite, RPC_BYTES, qqId, record} = require('./session-buffer.cjs');
+const {expect, fault, millis, scopeOf, shape, token} = require('./scoped-state.cjs');
+
+const LEDGER_BYTES = RPC_BYTES - 8 * 1024;
+const roots = ['tickets','quota','deliveries','social','life','memoryResets','jobs','vision','nativeAttempts'];
+const lifeKeys = ['rooms','events','cycles','next','period','evidence','last','discoveryReleases',
+  'diaryChecked','diaryDate','reminded','reviewDate','latestReview'];
+const forbidden = new Set(['__proto__','constructor','prototype']);
+const qqString = value => typeof value === 'string' && qqId(value);
+const room = value => typeof value === 'string' &&
+  /^(?:group|private):\d{1,16}$/u.test(value) && qqId(value.split(':')[1]);
+
+function tuple(key, size) {
+  let fields;
+  try { fields = JSON.parse(key); } catch { throw fault('INVALID_INPUT'); }
+  expect(Array.isArray(fields) && fields.length === size);
+  return fields;
+}
+
+function jsonTree(value, depth = 0) {
+  expect(depth <= 24);
+  if (Array.isArray(value)) {
+    expect(value.length <= 4096);
+    for (const item of value) jsonTree(item,depth+1);
+  } else if (record(value)) {
+    expect(Object.keys(value).length <= 4096);
+    for (const [key,item] of Object.entries(value)) {
+      expect(key.length <= 1000 && !forbidden.has(key));
+      jsonTree(item,depth+1);
+    }
+  } else {
+    expect(value === null || typeof value === 'boolean' || typeof value === 'string' || Number.isFinite(value));
+    if (typeof value === 'string') expect(value.length <= 32_000);
+  }
+}
+
+function validateLedger(value) {
+  shape(value,roots);
+  const {tickets,quota,deliveries,social,life,memoryResets,jobs,vision} = value;
+  if (tickets !== undefined) expect(Array.isArray(tickets) && tickets.every(record));
+  for (const container of [quota,deliveries,social,life,memoryResets,jobs,vision]) {
+    expect(container === undefined || record(container));
+  }
+  if(value.nativeAttempts!==undefined){
+    expect(record(value.nativeAttempts)&&Object.keys(value.nativeAttempts).length<=512);
+    for(const [key,at] of Object.entries(value.nativeAttempts)){
+      const [account,binding,roomKey,message]=tuple(key,4);
+      expect(qqString(account)&&token(binding)&&room(roomKey)&&token(message)&&millis(at));
+    }
+  }
+  if (memoryResets) {
+    shape(memoryResets,['all','groups']);
+    expect(typeof memoryResets.all === 'boolean' && Array.isArray(memoryResets.groups) && memoryResets.groups.every(qqString));
+  }
+  for (const [key,row] of Object.entries(social ?? {})) {
+    const [selfId,bindingId,botId,roomKey]=tuple(key,4);
+    scopeOf({selfId,bindingId,botId,roomKey});
+    expect(record(row));
+  }
+  for (const [key,row] of Object.entries(deliveries ?? {})) {
+    const [account,binding,roomKey,run,output,index]=tuple(key,6);
+    expect(qqString(account) && token(binding) && room(roomKey) && token(run) && token(output) &&
+      Number.isInteger(index) && index >= 0 && index < 16 && record(row) && ['unknown','accepted','handled'].includes(row.state) && millis(row.at));
+    expect(row.messageIds===undefined || Array.isArray(row.messageIds) && row.messageIds.every(id=>token(id)));
+    const related=row.relatedSourceIds;
+    if(related!==undefined)expect(run==='inbound' && roomKey.startsWith('group:') && Array.isArray(related) && related.length>0 && related.length<maxInboxRows &&
+      new Set(related).size===related.length && related.every(id=>token(id)&&id!==output));
+    if(row.state==='handled')expect(related!==undefined && index===0 && row.messageIds===undefined);
+  }
+  for (const [key,row] of Object.entries(quota ?? {})) {
+    const [account,binding,target,...rest]=key.split('/');
+    expect(!rest.length && qqString(account) && token(binding) && qqString(target?.replace(/^dm:/u,'')) &&
+      record(row) && millis(row.at) && millis(row.count) && millis(row.day));
+  }
+  if (life) {
+    shape(life,lifeKeys);
+    expect(life.events===undefined || Array.isArray(life.events) && life.events.length<=400);
+    for (const event of life.events ?? []) {
+      const owner=record(event) && /^qq:((?:private|group):\d{1,16}):(.+)$/u.exec(event.id);
+      expect(owner && token(owner[2]) && millis(event.at) &&
+        (event.sourceAt===undefined||millis(event.sourceAt)) && typeof event.text==='string');
+      scopeOf({selfId:event.selfId,bindingId:event.bindingId,botId:event.botId,roomKey:owner[1]});
+      if(event.organizerSource!==undefined){
+        const {senderId,isOwner}=event.organizerSource;
+        shape(event.organizerSource,['senderId','isOwner']);
+        expect(qqString(senderId)&&typeof isOwner==='boolean'&&millis(event.sourceAt)&&event.text.length<=180&&
+          (!owner[1].startsWith('private:')||owner[1]==='private:'+senderId&&isOwner));
+      }
+    }
+    expect(life.rooms===undefined || record(life.rooms));
+    for (const [key,row] of Object.entries(life.rooms ?? {})) {
+      const [selfId,bindingId,botId,taskId,senderId,...rest]=key.split('/');
+      expect(!rest.length && token(taskId) && qqString(senderId) && record(row) &&
+        row.selfId===selfId && row.bindingId===bindingId && row.botId===botId && row.senderId===senderId);
+      scopeOf({selfId,bindingId,botId,roomKey:'private:'+senderId});
+    }
+  }
+  jsonTree(value);
+}
+
+class LedgerStore {
+  constructor(root) {
+    this.file=path.join(root,'conversation-ledger.json');
+  }
+
+  load(input = {}) {
+    shape(input,[]);
+    const info=fs.lstatSync(this.file,{throwIfNoEntry:false});
+    if (!info) return {conversationState:null,revision:0};
+    expect(info.isFile() && info.size <= LEDGER_BYTES + 256);
+    const saved=JSON.parse(fs.readFileSync(this.file,'utf8'));
+    shape(saved,['format','revision','conversationState']);
+    expect(saved.format===1 && Number.isSafeInteger(saved.revision) && saved.revision>0);
+    validateLedger(saved.conversationState);
+    return {conversationState:saved.conversationState,revision:saved.revision};
+  }
+
+  save(input) {
+    shape(input,['conversationState','expectedRevision']);
+    expect(millis(input.expectedRevision));
+    const current=this.load();
+    if (current.revision!==input.expectedRevision) throw fault('REVISION_CONFLICT',{currentRevision:current.revision});
+    const {conversationState}=input;
+    validateLedger(conversationState);
+    if (Buffer.byteLength(JSON.stringify(conversationState))>LEDGER_BYTES) {
+      throw Object.assign(Error('会话账本超过实例存储上限。'),{rpcCode:-32001,rpcData:{code:'LEDGER_TOO_LARGE'}});
+    }
+    const revision=current.revision+1;
+    expect(Number.isSafeInteger(revision));
+    atomicWrite(this.file,JSON.stringify({format:1,conversationState,revision}),{durable:true});
+    return {revision};
+  }
+}
+
+module.exports={LedgerStore,LEDGER_BYTES};
