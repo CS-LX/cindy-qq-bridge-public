@@ -121,7 +121,7 @@ const BATCH2_METHODS = ['cycle/claim','cycle/finish','cycle/list','diary/read','
   'delivery/reserve','delivery/settle','delivery/dispatch','delivery/list'];
 const BATCH1_METHODS = ['emotion/reserve','emotion/apply','emotion/read','profile/patch','care/put','care/due','care/transition','route/record','route/list'];
 const LIFE_ORGANIZER_METHODS = ['care/list','life/organize','life/organized_read','life/organized_change','life/forget_impression','work/check_source','runtime/check'];
-const QQ_CONVERSATION_METHODS = ['group_history/observe','group_history/read','diagnostics/record','diagnostics/list','qq/face_catalog','media/decoder_status','longtext/retain','longtext/save','longtext/read'];
+const QQ_CONVERSATION_METHODS = ['ticket_image/append','ticket_image/seal','ticket_image/check','ticket_image/preview','ticket_image/remove','ticket_image/dispatch','group_history/observe','group_history/read','diagnostics/record','diagnostics/list','qq/face_catalog','media/decoder_status','longtext/retain','longtext/save','longtext/read'];
 const IM_METHODS = ['life.record_public_outcome', 'life/record_public_outcome', 'media/audio_chunk',
   'memory.correct', 'memory.forget', 'memory.timeline', 'memory/context', 'memory/correct', 'memory/forget',
   'memory/timeline', 'memory/upsert', 'onebot/set_token', 'onebot/token_status', 'stickers.set_visibility',
@@ -534,6 +534,46 @@ async function mockOneBot(t, reply) {
   t.after(() => { for (const socket of sockets) socket.destroy(); return new Promise(resolve => server.close(resolve)); });
   return {url: `ws://127.0.0.1:${server.address().port}`, requests, handshakes, event: raw => sendFrame(current, raw)};
 }
+
+test('review images reach OneBot in approved order once and unknown receipt stays blocked across restart', async t=>{
+  const {worker,dataDir,reopen}=fixture(t),{randomUUID}=require('node:crypto');
+  const {png,hash}=require('./fixtures/review-png.cjs');
+  const {LedgerStore}=require('../node/ledger-store.cjs');
+  const ledger=new LedgerStore(dataDir);
+  let reject=false;
+  const mock=await mockOneBot(t,request=>request.action==='send_group_msg'&&reject?{retcode:1500,message:'回执未确认'}:undefined);
+  const cfg={wsUrl:mock.url,carrier:'external',groupPolicies:{123:{mode:'mention'}}};
+  const methods=worker.methods;
+  methods.config(cfg);
+  await until(async()=> (await methods.state()).runtime.loggedIn);
+  const scope={selfId:'42',bindingId:'bound',botId:'buddy',roomKey:'group:123'},ticketId=randomUUID(),batchId=randomUUID();
+  const expiresAt=Date.now()+600000;
+  const images=[png(8),png(200)].map((bytes,index)=>{
+    const p={scope,ticketId,batchId,index,expiresAt};
+    assert.equal(methods['ticket_image/append']({...p,offset:0,base64:bytes.toString('base64')}).offset,bytes.length);
+    return methods['ticket_image/seal']({...p,bytes:bytes.length,sha256:hash(bytes)});
+  });
+  const tkt={id:ticketId,selfId:'42',bindingId:'bound',botId:'buddy',groupId:'123',sourceMessageId:'51',
+    status:'review_pending',publicConclusion:'仅供公开的结论',imageBatch:{id:batchId,expiresAt,images},
+    imageDelivery:[{state:'unknown',attempt:randomUUID()},{state:'pending'},{state:'pending'}]};
+  let rev=0;
+  const save=()=>{ledger.save({expectedRevision:rev++,conversationState:{tickets:[tkt]}});};
+  save();
+  const call=(index,m=methods)=>m['ticket_image/dispatch']({scope,ticketId,batchId,index,attempt:tkt.imageDelivery[index].attempt});
+  assert.equal((await call(0)).state,'not_sent');
+  tkt.status='verified';save();
+  assert.equal((await call(0)).state,'accepted');assert.equal((await call(0)).state,'unknown');
+  const wire=mock.requests.find(row=>row.action==='send_group_msg');
+  assert.deepEqual(wire.params.message[0],{type:'reply',data:{id:'51'}});
+  assert.equal(wire.params.message[1].data.file,'base64://'+png(8).toString('base64'));
+  tkt.imageDelivery[0].state='accepted';tkt.imageDelivery[1]={state:'unknown',attempt:randomUUID()};save();
+  reject=true;
+  assert.equal((await call(1)).state,'unknown');
+  const restarted=reopen().methods;restarted.config(cfg);
+  await until(async()=> (await restarted.state()).runtime.loggedIn);
+  assert.equal((await call(1,restarted)).state,'unknown');
+  assert.equal(mock.requests.filter(row=>row.action==='send_group_msg').length,2);
+});
 
 test('authorized job artifacts reach only the original QQ lane and partial file delivery never retries', async t => {
   const {worker,reopen}=fixture(t);

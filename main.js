@@ -1,7 +1,7 @@
 'use strict';
 // The companion sandbox loads classic, same-origin scripts. No Node globals are required here.
 async function startBridge(cindy){
-  const names=['host-im','inbound','context-builder','outbound','tickets','companion-life','social','sticker-vision','companion-maintenance','companion-state','companion-cycles','companion-explore','companion-evolution','companion-jobs','companion-creative','companion-ledger','companion-host','emotion-decisions','companion-research','work-grants'];
+  const names=['host-im','inbound','context-builder','outbound','tickets','companion-life','social','sticker-vision','companion-maintenance','companion-state','companion-cycles','companion-explore','companion-evolution','companion-jobs','companion-creative','companion-ledger','companion-host','emotion-decisions','companion-research','work-grants','ticket-images'];
   await Promise.all(names.map(name=>new Promise((resolve,reject)=>{
     const script=document.createElement('script');script.src='/lib/'+name+'.cjs';
     script.onload=resolve;script.onerror=()=>reject(Error('无法加载 '+name));document.head.appendChild(script);
@@ -396,7 +396,7 @@ async function startBridge(cindy){
     return {result,advice,row,report,reservation:reservation?.reserved&&row===e?e.traceId:undefined,assertCurrent};
   }
 
-  let send,tickets,life,vision,maintenance,cycles,explore,jobs,proposals,organizer;
+  let send,tickets,ticketImages,life,vision,maintenance,cycles,explore,jobs,proposals,organizer;
   const workLabels={repo:'核对仓库和反馈',file:'查看涉及的文件',image:'准备处理图片',song:'准备处理歌曲',search:'检索公开资料',other:'核对这件事'};
   const progressInFlight=new Map();
   async function workProgress(scope,event,tag,text){
@@ -582,7 +582,23 @@ async function startBridge(cindy){
         return send(pair.scope,pair.event,{parts:[{text}]});
       }});
     const verifyTicket=jobs.verifyTicket;
-    tickets=ticketModule.createTickets({items:ledger.tickets,save,canonical,verifySource,send,publicText:outbound.publicText,authorize:authorizeGroupWork,
+    const imageModule=globalThis.qqBridge['ticket-images'];
+    ticketImages=imageModule.create({rpc,fetchMedia:fetch,
+      verify:async t=>{
+        const pair=await verifySource(t);
+        const owner=await ownerWorkScope(host.pin({selfId:t.selfId}),true);
+        if(owner.botId!==t.botId||owner.sessionId!==t.sessionId||await canonical(t.botId,owner.sessionId)!==owner.sessionId)
+          throw Error('图片工单的主人配对或主会话已变化');
+        await verifySource(t);
+        return pair;
+      },
+      storage:async args=>{
+        const reply=await cindy.host.call('cindy_helper','storage_request',args);
+        const value=JSON.parse(reply.content.find(item=>item.type==='text').text);
+        if(reply.isError||value.ok!==true)throw Error('宿主交接不可读，请重新交接并检查插件权限');
+        return value;
+      }});
+    tickets=ticketModule.createTickets({items:ledger.tickets,save,canonical,verifySource,send,images:ticketImages,publicText:outbound.publicText,authorize:authorizeGroupWork,
       verifyWork:async t=>{
         await verifyTicket(t);
         if(t.jobId&&(!host.binding(t.groupId).ownerPaired||await canonical(t.botId,t.sessionId)!==t.sessionId))throw Error('工作事项配对已变化');
@@ -1138,7 +1154,9 @@ async function startBridge(cindy){
         stickerCount:data.stickerStats?.total||0,todayMessages:info.todayMessages??0,lastActiveAt:info.lastMessageAt,canReply:!blockReason,blockReason});
     }
     if(epoch!==host.snapshot().epoch || c!==config()) throw Error('会话状态更新中');
-    const records=ledger.tickets.map(({proof,sessionId,...t})=>t);
+    const records=ledger.tickets.map(({proof,sessionId,imageBatch,imageDelivery,...t})=>({...t,
+      ...(imageBatch?{imageReview:{id:imageBatch.id,expiresAt:imageBatch.expiresAt,count:imageBatch.images.length,
+        delivery:imageDelivery?.map(row=>row.state)}}:{})}));
     const affect=history.state?.affect||{};
     const {feedUrls=[],schedule={}}=history.state||{};
     let ownerTest;
@@ -1356,7 +1374,8 @@ async function startBridge(cindy){
         if(!lane) throw Error('未找到会话');
         return lane.target==='canonical'?cindy.companions.open({companionId:lane.botId}):cindy.observe.openTask({taskId:p.sessionId});
       }
-      case 'tickets.resolve':return tickets.resolve(p.id,p.action);
+      case 'tickets.resolve':return tickets.resolve(p.id,p.action,p.batchId);
+      case 'tickets.image_preview':return tickets.withTicket(p.id,t=>ticketImages.preview(t,p.index,p.offset,p.batchId));
       case 'approvals.resolve':{
         if(!['approve','reject'].includes(p.decision)) throw Error('审批决定无效');
         return tickets.resolve(p.id,p.decision==='approve'?'approve':'dismiss');
@@ -1600,13 +1619,17 @@ async function startBridge(cindy){
         });
       }else if(msg.tool==='qq_publish_outcome'){
         if(!msg.callId||identity.task_kind==='plugin_task')throw Error('缺少伙伴主对话凭据');
-        const item=await tickets.complete(id,publicConclusion,session);result={id,status:item.status};
+        const imageInput=globalThis.qqBridge['ticket-images'].sources(msg.args);
+        if(imageInput.length&&(identity.task_kind!=='companion'||activeReaders.has(session)))
+          throw Error('图片仅可从可信配对主人主会话明确交接');
+        const item=await tickets.complete(id,publicConclusion,session,imageInput);
+        result={id,status:item.status,...(item.imageBatch?{images:item.imageBatch.images.length,batchId:item.imageBatch.id}:{})};
       }else if(msg.tool==='qq_tickets'){
         const items=[];
         for(const t of ledger.tickets.filter(t=>t.sessionId===session && (!id||t.id===id)).slice(0,5)){
           if(await canonical(t.botId,session)!==session) throw Error('伙伴主对话已变更');
           await verifySource(t);
-          items.push({id:t.id,group:t.groupName,status:t.status,summary:t.summary,...(id?{original:ticketModule.ticketText(t),sources:t.sources}:{})});
+          items.push({id:t.id,group:t.groupName,status:t.status,summary:t.summary,...(globalThis.qqBridge['ticket-images'].required(t)?{imageReviewRequired:true}:{}),...(id?{original:ticketModule.ticketText(t),sources:t.sources}:{})});
         }
         result={items};
       }else throw Error('未授权的操作');

@@ -5,8 +5,8 @@
   "name": "QQ 伙伴通道",
   "description": "把 QQ 私聊和群聊接入 Cindy 伙伴，管理回复范围、群内记忆和待确认事项。",
   "whenToUse": "在配对的伙伴主对话按群、成员、日期、关键词查 QQ 群原话、上下文、PR 意见和反馈。也可管理 QQ 伙伴偏好、日记和已获准工单。",
-  "version": "1.0.11-dev",
-  "releaseNotes": "区分能力可用条件和实测回执，合并 QQ 决策建议，新增限已配对主人的本机群历史、消息卡、引用回查与反馈整理。",
+  "version": "1.0.12-dev",
+  "releaseNotes": "工单支持明确交接多张 PNG 或 JPEG 图片。工作台预览并验收同一批图片后，按顺序回传原群，记录逐项送达结果。",
   "kind": "chip",
   "entry": "main.js",
   "mainView": {
@@ -31,7 +31,8 @@
     "hiddenTasks": true,
     "targets": true,
     "observe": true,
-    "companions": true
+    "companions": true,
+    "hostTools": ["storage"]
   },
   "cindy": {
     "oneshotModel": "deepseek/deepseek-v4.1-flash",
@@ -66,7 +67,7 @@
     },
     {
       "name": "qq_publish_outcome",
-      "description": "仅在来源伙伴主对话验收后提交本群可公开结论，写入工作板并回复原消息。不得包含私聊、个人资料、本地信息或未核实进展。",
+      "description": "仅配对伙伴主对话提交这一工单的公开文字与指定图片供主人验收。绘制或导入后，用 ghost_call 顶层 attachments 显式交接本单的受管成图或原图文件，保持顺序，或传本单已核验 jobArtifactIds。不要手填附件指纹、路径或外链。图片工单必须附图。主人在工作台验收后插件回原群。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -76,7 +77,10 @@
           "publicConclusion": {
             "type": "string",
             "maxLength": 600
-          }
+          },
+          "attachments": {"type": "array"},
+          "cindy_handoff_files": {"type": "array"},
+          "jobArtifactIds": {"type":"array","maxItems":4,"items":{"type":"string","maxLength":100}}
         },
         "required": [
           "id",

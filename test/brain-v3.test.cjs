@@ -95,12 +95,19 @@ async function fixture(kv = v3(), initialRooms = {}, runtime = mockRuntime, init
     now:()=>data.now,findDecisionInbound:(scope,src,memberId)=>data.stored.find(row=>row.id===src.evidenceRef&&
       row.timestamp===src.at&&row.selfId===scope.selfId&&row.roomKey===scope.roomKey&&row.senderId===memberId&&!row.simulated)
   });
+  const imageStore=require('../node/ticket-images.cjs').createTicketImages(configDir,data.jobStore,{now:()=>data.now});
   const ledgerStore=data.ledgerStore=new (require('../node/ledger-store.cjs').LedgerStore)(configDir);
   const dailyStore=data.dailyStore=new (require('../node/batch2-store.cjs').Batch2Store)(configDir,{now:()=>data.now});
   if(initialLedger){configStore.load({legacyConfig:kv});data.kv={conversationState:clone(initialLedger)};}
   const sandboxWorker = async (method, params) => {
     data.calls.push([method, clone(params)]);
     switch (method) {
+      case 'ticket_image/append':return imageStore.append(params);
+      case 'ticket_image/seal':return imageStore.seal(params);
+      case 'ticket_image/check':imageStore.read(params);return {ok:true};
+      case 'ticket_image/preview':return imageStore.preview(params);
+      case 'ticket_image/remove':return imageStore.remove(params);
+      case 'ticket_image/dispatch':return data.onImageDispatch?.(params)??{state:'accepted',messageIds:['501']};
       case 'ledger/load':return ledgerStore.load({});
       case 'ledger/save':{
         const result=ledgerStore.save(clone(params));data.persisted=clone(params.conversationState);return result;
@@ -420,6 +427,7 @@ async function fixture(kv = v3(), initialRooms = {}, runtime = mockRuntime, init
       }))
     },
     host: {call: async (server, tool, args) => {
+      if(tool==='storage_request'&&data.storage)return {content:[{type:'text',text:JSON.stringify(await data.storage(args))}]};
       assert.equal(server, 'cindy_helper');
       data.hostCalls.push([tool, clone(args)]);
       const value = tool === 'list_history_devices' ? {devices: [{deviceId: 'local', name: '本机', isLocal: true}]}
@@ -498,9 +506,13 @@ async function fixture(kv = v3(), initialRooms = {}, runtime = mockRuntime, init
   };
 
   const context = startBrowserBridge({
-    cindy, console, URL, TextEncoder, crypto: webcrypto, Math: Object.assign(Object.create(Math), {random: () => data.random}),
+    cindy, console, URL, TextEncoder, btoa, crypto: webcrypto, Math: Object.assign(Object.create(Math), {random: () => data.random}),
     Date: class extends Date {static now() {return data.now;}},
     fetch: async (url, options) => {
+      if(url.startsWith('/media/')){
+        const body=data.reviewMedia?.get(url.slice(7));
+        return body?new Response(body,{headers:{'content-type':'image/png','content-length':String(body.length)}}):new Response(null,{status:404});
+      }
       if (url === '/kv' && options?.method === 'PUT') {
         if(Buffer.byteLength(options.body)>65536)return {ok:false,status:413};
         data.kv = JSON.parse(options.body);
@@ -613,7 +625,7 @@ test('manifest declares the companion bridge tools without adding host permissio
   });
   assert.equal(manifest.settingsHtml, 'ui/settings.html');
   assert.deepEqual(manifest.node, {entry: 'node/worker.cjs', protocol: 'json-rpc-stdio', lifecycle: 'resident'});
-  assert.deepEqual(manifest.agent, {tasks: true, hiddenTasks:true, targets: true, observe: true, companions: true});
+  assert.deepEqual(manifest.agent, {tasks: true, hiddenTasks:true, targets: true, observe: true, companions: true,hostTools:['storage']});
   assert.equal(manifest.routineEvents, undefined);
   assert.equal(manifest.imEntrance, true);
   const [tickets, publish, research] = manifest.tools;
@@ -629,7 +641,8 @@ test('manifest declares the companion bridge tools without adding host permissio
   assert.equal(publish.name, 'qq_publish_outcome');
   assert.deepEqual(publish.parameters, {
     type: 'object', required: ['id', 'publicConclusion'], additionalProperties: false,
-    properties: {id: {type: 'string'}, publicConclusion: {type: 'string', maxLength: 600}}
+    properties: {id: {type: 'string'}, publicConclusion: {type: 'string', maxLength: 600},attachments:{type:'array'},
+      cindy_handoff_files:{type:'array'},jobArtifactIds:{type:'array',maxItems:4,items:{type:'string',maxLength:100}}}
   });
   assert.equal(research.name, 'qq_research');
   assert.deepEqual(research.parameters, {
@@ -4108,6 +4121,41 @@ test('merged decisions apply independent advice to the real group and owner hand
   assert.equal(data.host('decisions').length,2);
   const adopted=new Set(data.node('diagnostics/record').filter(row=>row.decision?.adopted==='used').map(row=>row.decision.purpose));
   for(const purpose of ['participation','relationship','reply','gesture','memory','experience','care','tool'])assert.ok(adopted.has(purpose),purpose);
+});
+
+test('managed images require explicit scoped attachments and same-batch approval before partial retry',async()=>{
+  const {png,hash}=require('./fixtures/review-png.cjs');
+  const {data,a,owner,enter,quiet}=await nativeMemoryFixture({allowOwnerPrivate:true,life:lifeOnly({enabled:false})});
+  const dm=await enter('确认配对',null,{senderId:owner});await quiet(dm.number);
+  data.deferReview=true;
+  data.reviewMedia=new Map([[hash(png(10)),png(10)],[hash(png(200)),png(200)]]);
+  const first=await enter('请帮我画一只纸猫',a,{senderId:owner});
+  data.finish('run-'+first.number,'NO_REPLY');
+  const ticket=await eventually(()=>data.persisted.tickets.find(row=>row.status==='in_progress'));
+  const submit=(extra={},session='local-session')=>data.tool('qq_publish_outcome',{id:ticket.id,publicConclusion:'画作见图',...extra},session,'companion');
+  assert.equal((await submit()).ok,false);
+  assert.equal((await submit({attachments:['https://example.com/example.png']})).ok,false);
+  assert.equal((await submit({attachments:[...data.reviewMedia.keys()]},'unrelated')).ok,false);
+  const submitted=await submit({attachments:[...data.reviewMedia.keys()]});assert.equal(submitted.ok,true,submitted.message);
+  const batchId=submitted.result.batchId;
+  const action=(action,batch=batchId)=>data.ui('tickets.resolve',{id:ticket.id,action,batchId:batch});
+  assert.equal((await action('accept_review','old-batch')).ok,false);
+  const preview=await data.value('tickets.image_preview',{id:ticket.id,batchId,index:1,offset:0});
+  assert.equal(hash(Buffer.from(preview.base64,'base64')),hash(png(200)));
+  assert.equal(data.node('ticket_image/dispatch').length,0);
+  assert.equal((await action('return_review')).ok,true);
+  assert.equal((await data.ui('tickets.image_preview',{id:ticket.id,batchId,index:0,offset:0})).ok,false);
+  data.storage=async()=>({ok:true,result:{base64:png(10).toString('base64'),sha256:hash(png(10)),nextOffset:null}});
+  const attached={ref:'handoff:11111111-1111-4111-8111-111111111111',mimeType:'image/png',sha256:hash(png(10)),size:png(10).length,expiresAt:data.now+400000};
+  const replacement=await submit({cindy_handoff_files:[attached]});assert.equal(replacement.ok,true,replacement.message);
+  const current=replacement.result.batchId;
+  data.onImageDispatch=params=>params.index===-1?{state:'not_sent'}:{state:'accepted',messageIds:['501']};
+  assert.equal((await action('accept_review',current)).ok,false);
+  assert.deepEqual(data.persisted.tickets[0].imageDelivery.map(row=>row.state),['accepted','not_sent']);
+  data.onImageDispatch=()=>({state:'accepted',messageIds:['502']});
+  assert.equal((await action('retry_deliver',current)).ok,true);
+  assert.deepEqual(data.node('ticket_image/dispatch').map(row=>row.index),[0,-1,-1]);
+  assert.equal(data.persisted.tickets[0].status,'delivered');
 });
 
 test('group history tool requires the current paired canonical owner and rechecks authorization before egress',async()=>{

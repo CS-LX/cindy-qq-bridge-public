@@ -1,3 +1,4 @@
+import { TicketImagePreview } from '../components/TicketImagePreview';
 import { useEffect, useState } from 'react';
 import type { AppSnapshot, MediaEvidencePage, Page } from '../types';
 import { rpc } from '../lib/bridge';
@@ -99,7 +100,7 @@ function MediaJobEvidence({jobId,groupId}: {jobId:string;groupId:string}) {
   </div>;
 }
 
-export function CompanionWorkView({snap,onTicketAction}: {snap:AppSnapshot;onTicketAction:(id:string,action:'accept_review'|'return_review'|'retry_deliver')=>Promise<void>}) {
+export function CompanionWorkView({snap,onTicketAction}: {snap:AppSnapshot;onTicketAction:(id:string,action:'accept_review'|'return_review'|'retry_deliver',batchId?:string)=>Promise<void>}) {
   const [panel,setPanel] = useState<Panel|'work'|'history'>('work');
   const [groupId,setGroupId] = useState('');
   const [data,setData] = useState<Page<Row> | null>(null);
@@ -131,6 +132,7 @@ export function CompanionWorkView({snap,onTicketAction}: {snap:AppSnapshot;onTic
     setLoading(false);
     setExpanded(null);
   }
+  const [seenImages,setSeenImages]=useState<Record<string,boolean>>({});
   const groupsAllowed = ['knowledge','jobs','deliveries'].includes(panel);
   const ticketRows=[...new Map(snap.tickets.map(item=>[item.id,item])).values()]
     .filter(item=>panel==='history'?['delivered','dismissed'].includes(item.status):
@@ -138,7 +140,7 @@ export function CompanionWorkView({snap,onTicketAction}: {snap:AppSnapshot;onTic
   const labelsForTicket={approved:'待交接',in_progress:'处理中',review_pending:'待验收',verified:'发布或送达待处理',failed:'交接异常',delivered:'完成归档',dismissed:'已忽略'};
   async function resolve(id:string,action:'accept_review'|'return_review'|'retry_deliver'){
     setWorking(id);
-    try{await onTicketAction(id,action);}finally{setWorking(null);}
+    try{await onTicketAction(id,action,ticketRows.find(row=>row.id===id)?.imageReview?.id);}finally{setWorking(null);}
   }
   return <div className="animate-view flex flex-col gap-4 pb-5">
     <SectionTitle title="伙伴工作台" />
@@ -163,11 +165,14 @@ export function CompanionWorkView({snap,onTicketAction}: {snap:AppSnapshot;onTic
           {item.publicConclusion&&<p className="break-words whitespace-pre-wrap">{item.publicConclusion}</p>}
           {item.publishedAt&&<p>已发布公开结论{item.deliveryState==='accepted'?'，QQ 已接受':''}</p>}
           {item.deliveryPending&&<p>送达结果未知，请先核对原群回执。</p>}
+          {item.imageReview&&['review_pending','verified'].includes(item.status)&&<TicketImagePreview
+            key={item.imageReview.id} id={item.id} batch={item.imageReview}
+            onReady={ready=>setSeenImages(previous=>({...previous,[item.imageReview!.id]:ready}))} />}
           {item.status==='review_pending'&&<div className="flex flex-wrap gap-2">
             <MacButton size="sm" disabled={working===item.id} onClick={()=>void resolve(item.id,'return_review')}>退回处理</MacButton>
-            <MacButton size="sm" variant="primary" disabled={working===item.id} onClick={()=>void resolve(item.id,'accept_review')}>验收通过并回群</MacButton>
+            <MacButton size="sm" variant="primary" disabled={working===item.id||!!item.imageReview&&!seenImages[item.imageReview.id]} onClick={()=>void resolve(item.id,'accept_review')}>验收通过并回群</MacButton>
           </div>}
-          {item.status==='verified'&&!item.deliveryPending&&item.deliveryState==='not_sent'&&
+          {item.status==='verified'&&!item.deliveryPending&&(item.deliveryState==='not_sent'||item.imageReview?.delivery?.every(state=>state!=='unknown'))&&
             <MacButton size="sm" disabled={working===item.id} onClick={()=>void resolve(item.id,'retry_deliver')}>重试回群</MacButton>}
         </div>
       </div>)}

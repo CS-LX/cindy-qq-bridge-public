@@ -584,6 +584,7 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
     return diary;
   }
   const jobs = new JobStore(dataRoot);
+  const ticketImages=require('./ticket-images.cjs').createTicketImages(dataRoot,jobs);
   const deepMedia = new DeepMedia(dataRoot,jobs,deepMediaOptions);
   const lifeLedger=new LedgerStore(dataRoot);
   const history=require('./group-history.cjs').createHistory(dataRoot,{sessions,
@@ -1675,6 +1676,36 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
     return {ok: true, messageIds, partsSent, ...(forwarded ? {forwarded: true, nodeCount} : {})};
   }
 
+  async function dispatchTicketImage(input){
+    const scope=scopeOf(input.scope),room=roomOf(scope.roomKey);
+    let dispatched=false;
+    const messageIds=[];
+    const current=()=>{
+      const policy=config.groupPolicies[room.id],bot=policy?.targetCompanionId||config.targetCompanionId;
+      if(room.roomType!=='group'||!client.runtime.connected||!client.runtime.loggedIn||client.runtime.selfId!==scope.selfId||
+        !maySend(room)||bot&&bot!==scope.botId||policy?.bindingId&&policy.bindingId!==scope.bindingId)throw fault('PERMISSION_DENIED');
+      const t=lifeLedger.load().conversationState?.tickets?.find(row=>row.id===input.ticketId);
+      if(!t||t.groupId!==room.id||t.selfId!==scope.selfId||t.bindingId!==scope.bindingId||t.botId!==scope.botId||t.status!=='verified'||
+        t.imageBatch?.id!==input.batchId||!Number.isInteger(input.index)||input.index < -1||input.index>=t.imageBatch.images.length||
+        t.imageBatch.expiresAt<=Date.now())throw fault('PERMISSION_DENIED');
+      const position=input.index<0?t.imageBatch.images.length:input.index, intent=t.imageDelivery?.[position];
+      if(intent?.attempt!==input.attempt||intent.state!=='unknown'||t.imageDelivery.slice(0,position).some(row=>row.state!=='accepted'))throw fault('PERMISSION_DENIED');
+      return t;
+    };
+    try{
+      const t=current(),image=t.imageBatch.images[input.index];
+      const material=image?ticketImages.read({scope,ticketId:t.id,batchId:t.imageBatch.id,index:input.index,
+        expiresAt:t.imageBatch.expiresAt,mime:image.mime,bytes:image.bytes,sha256:image.sha256}):null;
+      try{ticketImages.markAttempt(input);}catch{return {state:'unknown',messageIds};}
+      const result=await send({roomKey:scope.roomKey,replyToMessageId:t.sourceMessageId,text:material?'':t.publicConclusion,singleBubble:true},
+        ()=>{current();dispatched=true;},{account:scope.selfId,material,onReceipt(id){messageIds.push(id);}});
+      if(result.partsSent===1&&messageIds.length===1)return {state:'accepted',messageIds};
+      return {state:'unknown',messageIds};
+    }catch(err){
+      if(!dispatched||err.notSent===true||err.rpcData?.notSent===true)return {state:'not_sent',messageIds:[]};
+      return {state:'unknown',messageIds};
+    }
+  }
   async function dispatchDelivery(input) {
     const scope=scopeOf(input.scope);
     const pending=jobs.prepareDelivery(input);
@@ -2031,6 +2062,12 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
     'job/put':input=>jobs.putJob(input),
     'job/get':input=>jobs.getJob(input),
     'job/list':input=>jobs.listJobs(input),
+    'ticket_image/append':input=>ticketImages.append(input),
+    'ticket_image/seal':input=>ticketImages.seal(input),
+    'ticket_image/check':input=>{ticketImages.read(input);return {ok:true};},
+    'ticket_image/preview':input=>ticketImages.preview(input),
+    'ticket_image/remove':input=>ticketImages.remove(input),
+    'ticket_image/dispatch':input=>queueOutbound(dispatchTicketImage,input),
     'artifact/stage':input=>jobs.stageArtifact(input),
     'artifact/register':input=>jobs.registerArtifact(input),
     'artifact/resolve':input=>jobs.resolveArtifact(input),
@@ -2261,6 +2298,7 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
   }
 
   const expiry = setInterval(() => {
+    try{ticketImages.prune();}catch{}
     try { approvals.expire(); jobs.pruneArtifacts(); } catch (error) { process.stderr.write(`审批过期记录保存失败（${error.code || error.name}）。\n`); }
   }, 30_000);
   expiry.unref();

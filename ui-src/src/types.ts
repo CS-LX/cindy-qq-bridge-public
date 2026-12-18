@@ -200,6 +200,7 @@ export interface GroupInfo {
 }
 
 export interface TicketItem {
+  imageReview?: {id:string;expiresAt:number;count:number;delivery?:Array<'pending'|'accepted'|'not_sent'|'unknown'>};
   jobStatus?: string;
   deliveryState?: 'not_sent' | 'unknown' | 'accepted';
   deliveryPending?: boolean;

@@ -12,6 +12,7 @@ const {pathToFileURL} = require('node:url');
 const root = path.resolve(__dirname, '../..');
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-dropdown-'));
 const screenshotDir = process.env.QQ_DROPDOWN_SCREENSHOTS;
+const {png}=require('../../test/fixtures/review-png.cjs');
 const manifest = JSON.parse(fs.readFileSync(path.join(root, 'ghost.json'), 'utf8'));
 const publicRepo = 'https://github.com/Rinorsi-xd/cindy-qq-bridge-public';
 const aboutUrls = [publicRepo, publicRepo + '/blob/main/LICENSE', publicRepo + '/issues'];
@@ -45,6 +46,7 @@ const server = http.createServer(async (req, res) => {
         {turn,at,stage:'context',status:'ok',persona:{configured:true,length:42,version:7}}],
         incidents:[{turn,reason:'IM_OUTPUT_UNAVAILABLE',count:1,lastAt:at}],recovered:1,failed:0};
     }
+    if (action === 'tickets.image_preview') data={mime:'image/png',base64:png(payload.index===0?10:200).toString('base64'),nextOffset:null};
     if (action === 'history.read') {
       const card={ref:'synthetic-ref',time:'样例时间 上海',role:'member',speaker:'样例成员',text:'这条讨论是只读资料',
         forward:false,reply:{ref:'reply-ref',speaker:'另一成员',text:'引用示例'},mentions:[{label:'伙伴'}],
@@ -204,6 +206,8 @@ async function run() {
     for (const width of [320,880,1440]) for (const theme of ['light','dark']) {
       snapshot = structuredClone(seed);
       snapshot.config.emotionDecisionModel = {model:'test-model-a',providerId:providerA};
+      snapshot.tickets=[{id:'sample-image-ticket',status:'review_pending',summary:'模拟图片待验收',groupName:'合成测试群',
+        imageReview:{id:'sample-image-batch',count:2,expiresAt:Date.now()+120000}}];
       snapshot.groups=[{groupId:'1101',groupName:'合成测试群',policy:{mode:'mention'}}];
       snapshot.companion = {
         revision: 1,
@@ -224,6 +228,15 @@ async function run() {
       await click('工作台');
       await until(()=>evaluate("document.querySelector('main')?.innerText.includes('伙伴工作台')"),'workbench');
       assert.ok(await evaluate("!document.querySelector('main').innerText.includes('能力状态')"));
+      await until(()=>evaluate('!!'+button('预览图片 · 2 张')),'ticket image preview');
+      assert.ok(await evaluate(button('验收通过并回群')+'.disabled'));
+      await click('预览图片 · 2 张');
+      await until(()=>evaluate("document.querySelectorAll('img[alt^=\"验收图片\"]').length===2 && !"+button('验收通过并回群')+'.disabled'),'image batch rendered');
+      await evaluate("document.querySelector('button[aria-label=\"查看大图 2\"]').click()");
+      await until(()=>evaluate("!!document.querySelector('dialog[open] img[alt=\"验收大图 2\"]')"),'second image zoom');
+      await key('Escape');
+      await until(()=>evaluate("!document.querySelector('dialog[open]')"),'image zoom closes on Escape');
+      assert.ok(await evaluate("document.documentElement.scrollWidth<=innerWidth"));
       assert.equal(await evaluate(`document.querySelector(${JSON.stringify(about)}) === null`), true);
       await evaluate(button('已支持的能力')+'.focus()');
       await cd('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13,text:'\r'});

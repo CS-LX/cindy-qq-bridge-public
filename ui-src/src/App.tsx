@@ -126,9 +126,9 @@ export function App() {
   );
 
   const handleTicketAction = useCallback(
-    async (id: string, action: 'approve' | 'dismiss' | 'retry_deliver' | 'accept_review' | 'return_review') => {
+    async (id: string, action: 'approve' | 'dismiss' | 'retry_deliver' | 'accept_review' | 'return_review', batchId?:string) => {
       try {
-        await rpc('tickets.resolve', { id, action });
+        await rpc('tickets.resolve', { id, action, batchId });
         await refresh();
         showToast(action === 'approve' ? '已放行并转交主脑' : action === 'dismiss' ? '已忽略' :
           action==='accept_review'?'已通过验收并确认回群':action==='return_review'?'已退回处理':'已确认本次回群', 'ok');
