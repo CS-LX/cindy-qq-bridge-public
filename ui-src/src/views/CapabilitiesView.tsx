@@ -1,4 +1,6 @@
-import { Pill } from '../components/ui';
+import { useState } from 'react';
+import { MacButton, Pill } from '../components/ui';
+import { rpc } from '../lib/bridge';
 import type { Availability, CompanionSnapshot, IntegrationName } from '../types';
 
 const qqCapabilities = [
@@ -34,8 +36,23 @@ const statuses = {
   unavailable: { label: '不可用', tone: 'neutral' },
 } as const;
 
-export function CapabilitiesView({ companion }: { companion?: CompanionSnapshot }) {
+export function CapabilitiesView({ companion, refresh }: { companion?: CompanionSnapshot; refresh:()=>Promise<void> }) {
   const cap = companion?.capabilities;
+  const [confirm,setConfirm]=useState(false);
+  const [busy,setBusy]=useState(false);
+  const [notice,setNotice]=useState('');
+  async function check(send:boolean){
+    setBusy(true);setConfirm(false);setNotice('');
+    try{
+      if(send){await rpc('capability.verify_owner',{confirmed:true});setNotice('QQ 已接受这一条验证私聊');}
+      else{
+        const result=await rpc<{connected:boolean;loggedIn:boolean}>('capability.check');
+        setNotice(result.loggedIn?'本机 OneBot 已连接并登录':result.connected?'已连接，登录尚未核实':'本机 OneBot 未连接');
+      }
+      await refresh();
+    }catch(err){setNotice(err instanceof Error?err.message:'验证暂时不可用');await refresh();}
+    finally{setBusy(false);}
+  }
   const sections = [
     { title: 'QQ 通道', rows: qqCapabilities.map(([id, label, check]) => ({ id, label, check, status: cap?.[id] })) },
     { title: '宿主与模型', rows: hostCapabilities.map(([id, label, check]) => ({ id, label, check, status: cap?.[id] })) },
@@ -52,6 +69,16 @@ export function CapabilitiesView({ companion }: { companion?: CompanionSnapshot 
         <p className="mt-1 text-[12px] text-[var(--c-ink-2)]">
           状态依据当前连接、授权和真实回执。本机回归覆盖单独列出。
         </p>
+        <div className="mt-2 flex flex-wrap gap-2">
+          <MacButton size="sm" disabled={busy} onClick={()=>void check(false)}>只读自检</MacButton>
+          {cap?.ownerPrivate?.canVerify&&<MacButton size="sm" disabled={busy} onClick={()=>setConfirm(true)}>验证主人私聊</MacButton>}
+        </div>
+        {confirm&&<div className="mt-2 flex flex-wrap items-center gap-2 text-[12px]">
+          <span>只向当前已配对的主人发送一条验证消息。</span>
+          <MacButton size="sm" variant="primary" onClick={()=>void check(true)}>发送这一条</MacButton>
+          <MacButton size="sm" onClick={()=>setConfirm(false)}>取消</MacButton>
+        </div>}
+        {notice&&<p role="status" className="mt-2 text-[12px]">{notice}</p>}
       </div>
       {sections.map(({ title, rows }) => (
         <section key={title} aria-label={title}>
@@ -75,6 +102,10 @@ function CapabilityRow({ label, check, status }: { label: string; check: string;
         <h4 className="m-0 text-[13px] font-semibold">{label}</h4>
         <p className="mt-1 text-[12px] leading-snug text-[var(--c-ink-2)]">{status?.reason ?? '当前宿主尚未提供状态说明。'}</p>
         <p className="mt-1 text-[12px] leading-snug text-[var(--c-ink-2)]">本机回归 · {check}</p>
+        {status?.verifiedAt&&<p className="mt-1 text-[12px] leading-snug text-[var(--c-ink-2)]">
+          {status.verification==='send_only'?'已验证发送':status.verification==='round_trip'?'已验证双向回传':'已验证业务回执'}
+          {' · '}{status.scope}{' · '}{new Date(status.verifiedAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})}
+        </p>}
       </div>
       <div className="mac-inset-controls">
         <Pill tone={tone}>{stateLabel}</Pill>

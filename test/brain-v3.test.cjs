@@ -152,6 +152,9 @@ async function fixture(kv = v3(), initialRooms = {}, runtime = mockRuntime, init
         groups: [{groupId: '101', name: '测试群', policyMode: 'mention', bufferedCount: data.stored.filter(row => row.roomKey === group).length}],
         pendingApprovalsCount: data.approvals.length,
         stickerStats: {total: data.stickers.length}};
+      case 'runtime/check': return {connected:true,loggedIn:true};
+      case 'work/check_source': return {exact:data.stored.some(row=>row.id===params.source.evidenceRef&&row.senderId===params.senderId&&
+        row.roomKey===params.scope.roomKey&&row.selfId===params.scope.selfId&&row.at&&!row.simulated&&row.text===params.text)};
       case 'runtime': return {ok: true, message: params.op + ' ok', runtime, qr: {}};
       case 'inbox': return data.inbox.splice(0, params.limit);
       case 'runtime_meta/get': return {rooms: data.rooms};
@@ -180,6 +183,7 @@ async function fixture(kv = v3(), initialRooms = {}, runtime = mockRuntime, init
         truncationCount: data.traces.filter(row => row.stage === 'context_truncation').length};
       case 'send':
         if(data.beforeDispatch)await data.beforeDispatch(params);
+        if(params.expectedSelfId&&data.verificationUnknown)return {ok:false,partsSent:0,messageIds:[]};
         if (params.simulated) {
           for (const segment of params.segments || []) {
             data.stored.push({...segment, roomKey: params.roomKey, direction: 'out', simulated: true});
@@ -1049,12 +1053,76 @@ test('QQ capability status stays pending until real host evidence and explains u
   data.finish('run-1','{"bubbles":["[face:14]"]}');
   await eventually(()=>data.traces.some(row=>row.message==='QQ 已接受回复'));
   assert.equal((await data.value('get_state')).companion.capabilities.nativeFace.state,'supported');
-  data.cindy.tasks.listBindings=async()=>[{id:'qq-binding',botId:'local-bot',ownerPaired:false}];
+  data.cindy.tasks.listBindings=async()=>[{id:'replacement-binding',botId:'local-bot',ownerPaired:false}];
   assert.equal((await data.ui('native.refresh')).ok,false);
   await data.value('native.refresh');
   const next=(await data.value('get_state')).companion.capabilities;
   assert.equal(next.ownerPrivate.state,'unavailable');
   assert.equal(next.nativeFace.state,'pending_real_host');
+});
+
+test('owner verification requires explicit one-time consent and distinguishes a send from a business round trip',async()=>{
+  const settings=v3({ownerUins:['1201'],allowOwnerPrivate:true});
+  const carrier={...mockRuntime,selfId:'1301'};
+  const data=await fixture(settings,{},carrier);
+  const lane={botId:'local-bot',target:'canonical',isOwnerLane:true,chatType:'direct',
+    routeKey:'qq:dm:1201',sessionId:'local-session',revision:1};
+  assert.equal((await data.value('capability.check')).loggedIn,true);
+  assert.equal((await data.ui('capability.verify_owner',{confirmed:true})).ok,false);
+  assert.equal(data.node('send').length,0);
+  data.lanes.set(lane.routeKey,lane);
+  data.lanes.set('other',{...lane,routeKey:'qq:dm:1202'});
+  assert.equal((await data.ui('capability.verify_owner',{confirmed:true})).ok,false);
+  data.lanes.delete('other');
+  assert.equal((await data.ui('capability.verify_owner')).ok,false);
+  const attempts=await Promise.all([1,2].map(()=>data.ui('capability.verify_owner',{confirmed:true})));
+  assert.equal(attempts.filter(result=>result.ok).length,1);
+  assert.equal(data.node('send').length,1);
+  assert.equal(data.node('send')[0].userId,'1201');
+  const proof=(await data.value('get_state')).companion.capabilities.ownerPrivate;
+  assert.equal(proof.verification,'send_only');
+  assert.equal(proof.canVerify,false);
+  const restarted=await fixture(settings,{},carrier,data.persisted);
+  restarted.lanes.set(lane.routeKey,lane);
+  assert.equal((await restarted.ui('capability.verify_owner',{confirmed:true})).ok,false);
+  assert.equal(restarted.node('send').length,0);
+  const unknown=await fixture(settings,{},carrier);
+  unknown.lanes.set(lane.routeKey,lane);
+  unknown.verificationUnknown=true;
+  assert.equal((await unknown.ui('capability.verify_owner',{confirmed:true})).ok,false);
+  const afterUnknown=await fixture(settings,{},carrier,unknown.persisted);
+  afterUnknown.lanes.set(lane.routeKey,lane);
+  assert.equal((await afterUnknown.ui('capability.verify_owner',{confirmed:true})).ok,false);
+  assert.equal(afterUnknown.node('send').length,0);
+  restarted.lanes.set(lane.routeKey,{...lane,sessionId:'replacement'});
+  assert.equal((await restarted.value('get_state')).companion.capabilities.ownerPrivate.verification,undefined);
+});
+
+test('an owner or scoped delegate can hand off one original request and a revoked delegate cannot research',async()=>{
+  const {data,a,b,owner,enter}=await nativeMemoryFixture({allowOwnerPrivate:true});
+  data.lanes.set('qq:dm:'+owner,{botId:'local-bot',target:'canonical',isOwnerLane:true,chatType:'direct',
+    routeKey:'qq:dm:'+owner,sessionId:'local-session',revision:1});
+  const patch={groupId:a,memberId:'1401',kind:'search',days:1};
+  const {items:[grant]}=await data.value('work_grants.put',patch);
+  const first=await enter('请搜索示例工具公开文档',a);
+  data.finish('run-'+first.number,'NO_REPLY');
+  const delegated=await eventually(()=>data.persisted.tickets.find(row=>row.status==='in_progress'));
+  assert.equal(delegated.authority.grantId,grant.id);
+  assert.deepEqual(delegated.sources.map(row=>row.text),[first.event.text]);
+  assert.equal(data.node('send')[0].replyToMessageId,first.event.messageId);
+  await data.value('work_grants.revoke',{groupId:a,id:grant.id});
+  assert.equal((await data.tool('qq_research',{id:delegated.id,query:'示例工具公开文档'},'local-session','companion')).ok,false);
+  for(const [group,senderId,text,reason] of [[a,owner,'请用 Mivo 画一只纸猫','owner'],[b,'1401','请搜索示例工具公开文档','pending']]){
+    const turn=await enter(text,group,{senderId});
+    data.finish('run-'+turn.number,JSON.stringify({feedback:'测试委托'}));
+    const ticket=await eventually(()=>data.persisted.tickets.find(row=>row.sourceMessageId===turn.event.messageId&&
+      row.status===(reason==='owner'?'in_progress':'pending_review'))).catch(err=>{
+        throw Error(JSON.stringify({reason,status:data.persisted.tickets.map(row=>[row.sourceMessageId,row.status,row.authority?.kind]),
+          traces:data.traces.slice(-5).map(row=>[row.stage,row.reason,row.summary,row.message])}),{cause:err});
+      });
+    assert.equal(ticket.authority?.source,reason==='owner'?'owner':undefined);
+  }
+  assert.equal(data.host('targets.send').length,2);
 });
 
 test('a binding notice in the directed window invalidates the old mention and leaves the next on its own',async()=>{
@@ -2726,10 +2794,8 @@ test('the resident cadence organizes old bound evidence, resumes failures, and r
   data.finish('run-1','NO_REPLY');
   await eventually(()=>data.traces.some(row=>row.message==='主动沉默'));
   assert.deepEqual(data.persisted.life.events.at(-1).organizerSource,{senderId:'1401',isOwner:false,label:'群友'});
-  data.memberClaim=[{token:'verified-claim'}];
-  data.finishMember=({release})=>({member:release?null:{tier:'tagged'}});
   release({remaining:0,changed:true});
-  await eventually(()=>data.node('life/finish_member').some(row=>!row.release));
+  await eventually(async()=> (await data.value('get_state')).life.organization.state==='ready');
   data.organize=()=>({remaining:0,changed:false});
   data.advance(30000);
   await data.tickCadence(30000);
@@ -2787,8 +2853,8 @@ test('heartbeat follows up an original owner topic privately only after quiet ho
   time('2026-12-07T22:00:00');
   data.archive.writeDiary({date:'2026-12-07',kind:'self',content:'严禁从日记带出的哨兵'});
   data.life.affect.pendingVent={summary:'不应带入的群倾诉'};
-  data.models.push({confidence:1,mood:'comfort',care:'明天看医生',afterHours:1});
-  const first=await enter('我明天看医生',null);
+  data.models.push({confidence:1,mood:'comfort',care:'明天看医生',followup:'ask_later',afterHours:1});
+  const first=await enter('我明天看医生，晚点可以问问我',null);
   await quiet(first.number);
   time('2026-12-07T23:30:00');
   data.models.push({});

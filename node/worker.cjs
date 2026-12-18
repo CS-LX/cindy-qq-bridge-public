@@ -600,22 +600,30 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
   function organizedEvidence(scope,sources) {
     if(!Array.isArray(sources)||sources.length>400)throw fault('INVALID_INPUT');
     const refs=new Map(sources.filter(row=>typeof row?.messageId==='string'&&Number.isFinite(row.at)).map(row=>[row.messageId,row]));
-    const original=(sessions.rooms.get(scope.roomKey)?.messages??[]).filter(row=>row.direction==='in'&&row.selfId===scope.selfId&&
+    const roomRows=sessions.rooms.get(scope.roomKey)?.messages??[];
+    const conversation=lifeLedger.load().conversationState;
+    const original=roomRows.filter(row=>row.direction==='in'&&row.selfId===scope.selfId&&
       !row.simulated&&!incompleteHistory(row)&&!row.quote&&!row.replyToId&&!row.images?.length&&!row.links?.length&&
       !row.files?.length&&!row.videos?.length&&!row.text?.includes('[合并转发')&&matches(row,refs.get(row.id)))
       .map(row=>({...row,trustedOwner:row.isOwner===true&&config.ownerUins.includes(row.senderId)}));
     const known=new Set(original.map(row=>row.id));
     const prefix='qq:'+scope.roomKey+':';
-    const stored=(lifeLedger.load().conversationState?.life?.events??[]).flatMap(event=>{
+    const stored=(conversation?.life?.events??[]).flatMap(event=>{
       if(!event.organizerSource||!event.id.startsWith(prefix)||
         ['selfId','bindingId','botId'].some(key=>scope[key]!==event[key])) return [];
       const id=event.id.slice(prefix.length), ref=refs.get(id);
       if(!ref||known.has(id)||ref.at!==event.at||ref.sourceAt!==event.sourceAt) return [];
-      const {senderId,isOwner}=event.organizerSource;
-      return [{id,senderId,timestamp:event.sourceAt,text:event.text,
+      const {senderId,isOwner,label}=event.organizerSource;
+      return [{id,senderId,senderName:label,timestamp:event.sourceAt,text:event.text,
         trustedOwner:isOwner&&config.ownerUins.includes(senderId)}];
     });
-    return [...original,...stored].sort((a,b)=>a.timestamp-b.timestamp);
+    return [...original,...stored].map(row=>{
+      const key=JSON.stringify([scope.selfId,scope.bindingId,scope.roomKey,'inbound',row.id,0]);
+      const receipt=conversation?.deliveries?.[key];
+      const replyIds=receipt?.state==='accepted'?(receipt.messageIds??[]).filter(id=>roomRows.some(reply=>
+        reply.direction==='out'&&!reply.simulated&&reply.senderId===scope.selfId&&reply.id===id&&reply.replyToId===row.id)):[];
+      return {...row,replyIds};
+    }).sort((a,b)=>a.timestamp-b.timestamp);
     function matches(row,ref){
       return ref&&(Number.isFinite(ref.sourceAt)?row.timestamp===ref.sourceAt:Math.abs(row.timestamp-ref.at)<=600000);
     }
@@ -1444,6 +1452,7 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
     if (authorized && (simulated || !client.runtime.loggedIn || client.runtime.selfId !== authorized.account)) throw fault('PERMISSION_DENIED');
     const socket = client.socket;
     const selfId = client.runtime.selfId;
+    if(input.expectedSelfId!==undefined&&input.expectedSelfId!==selfId)throw definite('OneBot 登录身份已变化。');
     const group = room.roomType === 'group';
     const ownerPrivate = !group && config.ownerUins.includes(room.id);
     const guestPrivate = input.guestPrivate === true || !group && !ownerPrivate;
@@ -1486,6 +1495,8 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
 
     async function api(action, params, timeout) {
       if (input.quietSensitive && inQuietHours(Date.now(),config.life.quietStartHour,config.life.quietEndHour)) throw definite('已进入免打扰时段');
+      if (input.expectedSelfId!==undefined && (group||!config.allowOwnerPrivate||!config.ownerUins.includes(room.id)))
+        throw definite('主人私聊授权已变化。');
       if (!maySend(room, input.guestPrivate) || !client.isOpen(socket) || (selfId && selfId !== client.runtime.selfId)) {
         throw definite('发送目标策略或 OneBot 连接已变化。');
       }
@@ -2085,6 +2096,21 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
     'life/prune_members': input => lifeStore().pruneMembers(input),
     'life/list_member_groups': () => ({groupIds: lifeStore().memberGroups()}),
     'life/claim_member': claimGroupMember,
+    'work/check_source':input=>{
+      const scope=organizedScope(input),row=findInbound(scope,input.source,input.senderId);
+      return {exact:!!row&&scope.roomKey.startsWith('group:')&&row.at===true&&!row.hasAttachment&&row.text===input.text&&!row.replyToId&&!row.images?.length&&!row.links?.length&&
+        !row.files?.length&&!row.videos?.length&&!row.audioRefs?.length&&!row.poke};
+    },
+    'runtime/check':async()=>{
+      const socket=client.socket,selfId=client.runtime.selfId;
+      if(!client.isOpen(socket)||!selfId)return {connected:false,loggedIn:false,checkedAt:Date.now()};
+      const [status,identity]=await Promise.all([
+        client.api('get_status',{},3000,socket).catch(()=>null),
+        client.api('get_login_info',{},3000,socket).catch(()=>null)
+      ]);
+      const connected=client.isOpen(socket)&&client.runtime.selfId===selfId;
+      return {connected,loggedIn:connected&&!!status&&status.online!==false&&qqId(identity?.user_id)===selfId,checkedAt:Date.now()};
+    },
     'life/finish_member': finishGroupMember,
     'life/organize': input => {
       const scope=organizedScope(input);
@@ -2095,10 +2121,14 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
     },
     'life/organized_read':input=>{
       const scope=organizedScope(input);
-      const result=organizer.list({scope,withSources:input.withSources===true&&!scope.roomKey.startsWith('group:')});
+      const result=organizer.list({scope,withSources:input.withSources===true&&!scope.roomKey.startsWith('group:'),
+        includeImpressions:input.includeImpressions===true});
       const room=roomOf(scope.roomKey);
       if(input.includeImpressions===true&&room.roomType==='group'){
-        result.impressions=lifeStore().queryTimeline({filter:'impression',groupId:room.id,limit:80},{bindingScope:scope}).items;
+        const current=result.impressions??[],seen=new Set(current.map(row=>row.id));
+        const forgotten=new Set(organizer.forgottenMembers(scope));
+        result.impressions=[...current,...lifeStore().queryTimeline({filter:'impression',groupId:room.id,limit:80},{bindingScope:scope}).items
+          .filter(row=>!seen.has(row.id)&&!forgotten.has(row.id.split(':').at(-1)))];
       }
       return result;
     },
@@ -2106,6 +2136,13 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
       const result=organizer.change({...input,scope:organizedScope(input)});
       changed();
       return result;
+    },
+    'life/forget_impression':input=>{
+      const scope=organizedScope(input);
+      if(!scope.roomKey.startsWith('group:')||!qqId(input.memberId))throw fault('INVALID_INPUT');
+      const deleted=organizer.forgetMember(scope,input.memberId);
+      if(deleted)changed();
+      return {deleted};
     },
     'life/read_gaps': () => lifeStore().readGaps(),
     'life/upsert_gap': input => { const result = lifeStore().upsertGap(input); changed(); return result; },

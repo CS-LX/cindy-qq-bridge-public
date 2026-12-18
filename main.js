@@ -1,12 +1,13 @@
 'use strict';
 // The companion sandbox loads classic, same-origin scripts. No Node globals are required here.
 async function startBridge(cindy){
-  const names=['host-im','inbound','context-builder','outbound','tickets','companion-life','social','sticker-vision','companion-maintenance','companion-state','companion-cycles','companion-explore','companion-evolution','companion-jobs','companion-creative','companion-ledger','companion-host','emotion-decisions','companion-research'];
+  const names=['host-im','inbound','context-builder','outbound','tickets','companion-life','social','sticker-vision','companion-maintenance','companion-state','companion-cycles','companion-explore','companion-evolution','companion-jobs','companion-creative','companion-ledger','companion-host','emotion-decisions','companion-research','work-grants'];
   await Promise.all(names.map(name=>new Promise((resolve,reject)=>{
     const script=document.createElement('script');script.src='/lib/'+name+'.cjs';
     script.onload=resolve;script.onerror=()=>reject(Error('无法加载 '+name));document.head.appendChild(script);
   })));
   const [native,inbound,context,outbound,ticketModule,lifeModule,social,visionModule,maintenanceModule,companion,cycleModule,exploreModule,evolution,jobModule]=names.map(n=>globalThis.qqBridge[n]);
+  const workGrants=globalThis.qqBridge['work-grants'];
   const channel=new BroadcastChannel('cindy-qq-bridge');
   let revision=Date.now(),state,ready,refreshTimer,busy,initialized=false,problem='';
   const config=()=>state.config;
@@ -77,7 +78,12 @@ async function startBridge(cindy){
     try{await save();}catch(err){ledger.memoryResets=pending;throw err;}
   }
   async function editMemory(method,p){
+    const member=method==='memory/forget'&&p.kind==='impression'&&/^member:(\d{1,16}):(\d{1,16})$/u.exec(p.id);
+    const scope=member?lifeScope('group:'+member[1]):null;
+    if(scope)await host.guard(host.pin({groupId:member[1],selfId:scope.selfId}));
+    const scopedForget=scope?await rpc('life/forget_impression',{scope,memberId:member[2]}):null;
     const result=await rpc(method,p);
+    if(scopedForget?.deleted)Object.assign(result,{deleted:true,previousScope:{visibility:'group',sourceGroupId:member[1]}});
     if(result.deleted===false) return result;
     const scopes=[result.previousScope,result.scope].filter(Boolean);
     if(!scopes.length) throw Error('无法确认记忆原有范围');
@@ -93,7 +99,12 @@ async function startBridge(cindy){
       if(typeof room!=='string') continue;
       if(room.startsWith('group:')&&(publicChange||groupIds.has(room.slice(6))) || room.startsWith('private:')&&privateChange) delete ledger.social[key];
     }
-    if(ledger.life.events)ledger.life.events=ledger.life.events.filter(e=>e.id.startsWith('qq:private:')?!privateChange:!publicChange&&!groupIds.has(e.id.split(':')[2]));
+    if(ledger.life.events)ledger.life.events=ledger.life.events.filter(e=>{
+      if(e.id.startsWith('qq:private:'))return !privateChange;
+      if(publicChange)return false;
+      if(!groupIds.has(e.id.split(':')[2]))return true;
+      return !!member&&e.organizerSource?.senderId!==member[2];
+    });
     delete ledger.life.latestReview;
     if(privateChange) for(const row of Object.values(ledger.life.rooms||{})) delete row.care;
     const pending=ledger.memoryResets;
@@ -129,7 +140,28 @@ async function startBridge(cindy){
     return {scope,event};
   }
   async function verifySource(t){
-    const pair=restore(t,t.groupId);await guard(pair.scope,pair.event);return pair;
+    const pair=restore(t,t.groupId);await guard(pair.scope,pair.event);
+    if(t.authority?.source==='owner'&&(await ownerWorkScope(host.pin({selfId:t.selfId}))).roomKey!=='private:'+t.requesterId)
+      throw Error('主人配对已变化');
+    if(t.authority&&(!['mention','smart'].includes(config().groupPolicies[t.groupId]?.mode)||config().groupPolicies[t.groupId]?.frontendTriageOnly))
+      throw Error('来源群的工作策略已变化');
+    if(!workGrants.current(ledger,t,config().ownerUins,ticketModule.privateLookup))throw Error('本次操作授权已失效');
+    return pair;
+  }
+  async function authorizeGroupWork(ticket,e,s,rows){
+    if(rows.length!==1||!e.at||config().groupPolicies[e.groupId]?.frontendTriageOnly||
+      !['smart','mention'].includes(config().groupPolicies[e.groupId]?.mode))return;
+    const candidate=workGrants.automatic(ledger,ticket,{memberId:e.senderId,owner:e.isOwner,text:e.text},ticketModule.privateLookup);
+    if(!candidate)return;
+    await guard(s,e);
+    if(candidate.source==='owner'){
+      const owner=await ownerWorkScope(host.pin({selfId:e.selfId})).catch(()=>null);
+      if(owner?.roomKey!=='private:'+e.senderId)return;
+    }
+    const {exact}=await rpc('work/check_source',{scope:companion.scopeOf(e),source:companion.sourceOf(e),senderId:e.senderId,text:e.text});
+    await guard(s,e);
+    if(!exact||config().groupPolicies[e.groupId]?.frontendTriageOnly||!['smart','mention'].includes(config().groupPolicies[e.groupId]?.mode)||!workGrants.current(ledger,{...ticket,authority:candidate},config().ownerUins,ticketModule.privateLookup))return;
+    return candidate;
   }
   async function canonical(id,session){
     if(!session) return;
@@ -182,17 +214,6 @@ async function startBridge(cindy){
           if(!active()){requested=true;return;}
           const result=await rpc('life/organize',{scope,sources});
           pending||=result.remaining>0;
-          if(!group||!active())continue;
-          const claim=await rpc('life/claim_member',{scope,sources});
-          if(!claim)continue;
-          try{
-            await host.guard(host.pin({groupId:group,selfId:scope.selfId}));
-            if(!active()){requested=true;return;}
-            const done=await rpc('life/finish_member',{token:claim.token,scope});
-            pending||=!!done.member;
-          }finally{
-            await rpc('life/finish_member',{token:claim.token,release:true}).catch(()=>{});
-          }
         }
         more||=pending;
         requested||=more||cursor!==0;
@@ -207,7 +228,7 @@ async function startBridge(cindy){
     }
     return {tick,queue,snapshot:()=>status};
   }
-  async function ownerWorkScope(pin){
+  async function ownerWorkScope(pin,withSession=false){
     await host.guard(pin);
     const c=config();
     if(!pin.selfId||!c.allowOwnerPrivate||!host.binding().ownerPaired)throw Error('请先启用并配对主人私聊');
@@ -217,7 +238,38 @@ async function startBridge(cindy){
     const owners=lanes.filter(l=>l.botId===pin.botId&&l.target==='canonical'&&l.isOwnerLane===true&&l.chatType==='direct'&&!l.archived);
     const sender=owners.length===1&&/^qq:dm:([1-9][0-9]{0,15})$/.exec(owners[0].routeKey)?.[1];
     if(!sender||!c.ownerUins.includes(sender)||sender===pin.selfId)throw Error('无法确认主人私聊，请检查当前配对');
-    return {selfId:pin.selfId,bindingId:pin.bindingId,botId:pin.botId,roomKey:'private:'+sender};
+    const scope={selfId:pin.selfId,bindingId:pin.bindingId,botId:pin.botId,roomKey:'private:'+sender};
+    if(!withSession)return scope;
+    if(typeof owners[0].sessionId!=='string'||!owners[0].sessionId)throw Error('缺少主人私聊会话回执');
+    return {...scope,sessionId:owners[0].sessionId};
+  }
+  const verificationKey=proof=>JSON.stringify([proof.selfId,proof.bindingId,proof.botId,proof.roomKey,proof.sessionId||'']);
+  function rememberVerification(name,proof){
+    const records=ledger.qqVerification??={};
+    const key=name.startsWith('attempt:')?name:name+':'+verificationKey(proof);
+    if(Object.keys(records).length>=120&&!Object.hasOwn(records,key)){
+      const oldest=Object.entries(records).filter(([id])=>!id.startsWith('attempt:')).sort((a,b)=>a[1].at-b[1].at)[0];
+      if(!oldest)return false;
+      delete records[oldest[0]];
+    }
+    records[key]=proof;return true;
+  }
+  async function verifyOwnerPrivate(){
+    const pin=host.pin({selfId:account}),owner=await ownerWorkScope(pin,true);
+    const key='attempt:'+verificationKey(owner);
+    const old=ledger.qqVerification?.[key];
+    if(old)throw Error(old.kind==='send_only'?'当前配对已发送过验证消息':'已尝试发送，请在 QQ 核对；不会再次发送');
+    if(!rememberVerification(key,{...owner,kind:'unknown',at:Date.now()}))throw Error('验证记录已达上限');
+    await save();
+    if(verificationKey(await ownerWorkScope(pin,true))!==verificationKey(owner))throw Error('主人私聊配对已变化');
+    const receipt=await rpc('send',{userId:owner.roomKey.slice(8),expectedSelfId:owner.selfId,singleBubble:true,text:'这是一条 QQ 伙伴通道的私聊送达验证消息。'});
+    if(!receipt?.ok||receipt.partsSent!==1||receipt.messageIds?.length!==1)throw Error('未获得发送回执，请在 QQ 核对');
+    if(verificationKey(await ownerWorkScope(pin,true))!==verificationKey(owner))throw Error('回执属于已变化的配对');
+    const proof={...owner,kind:'send_only',at:Date.now()};
+    rememberVerification(key,proof);
+    if(ledger.qqVerification['ownerPrivate:'+verificationKey(owner)]?.kind!=='round_trip')
+      rememberVerification('ownerPrivate',proof);
+    await save();return proof;
   }
   function observeRoute(args){
     try{
@@ -307,7 +359,7 @@ async function startBridge(cindy){
   }
   async function ticketProgress(t){
     const {scope,event}=await verifySource(t);
-    return workProgress(scope,event,'work-approved','主人已经放行，我先'+(workLabels[t.workKind]||'核对原请求')+'，有结果再回这条');
+    return workProgress(scope,event,'work-approved',(t.authority?'我先':'主人已经放行，我先')+(workLabels[t.workKind]||'核对原请求')+'，有结果再回这条');
   }
   async function beforeJobSubmit(ref,job,ticket){
     if(ticket)return ticketProgress(ticket);
@@ -325,7 +377,8 @@ async function startBridge(cindy){
       if(binding.id!==scope.bindingId||binding.botId!==scope.botId)return false;
       if(!ref.ticketId)return binding.ownerPaired&&c.allowOwnerPrivate&&c.ownerUins.includes(ref.origin.senderId);
       const ticket=ledger.tickets.find(row=>row.id===ref.ticketId&&row.status==='in_progress');
-      if(!ticket||!['mention','smart'].includes(c.groupPolicies[groupId]?.mode))return false;
+      if(!ticket||!['mention','smart'].includes(c.groupPolicies[groupId]?.mode)||
+        !workGrants.current(ledger,ticket,c.ownerUins,ticketModule.privateLookup))return false;
       jobModule.matchTicket(ref,jobModule.ticketRef(ticket));
       return true;
     },
@@ -355,6 +408,7 @@ async function startBridge(cindy){
     }
     const t=ledger.tickets.find(x=>x.id===args.ticketId&&x.status==='in_progress');
     if(!t)throw Error('事项尚未通过主人审批');
+    if(t.authority&&t.authority.kind!==args.kind)throw Error('工单未授权此能力');
     ticketModule.ticketText(t);
     await verifySource(t);
     return jobModule.ticketRef(t);
@@ -475,7 +529,7 @@ async function startBridge(cindy){
         return send(pair.scope,pair.event,{parts:[{text}]});
       }});
     const verifyTicket=jobs.verifyTicket;
-    tickets=ticketModule.createTickets({items:ledger.tickets,save,canonical,verifySource,send,publicText:outbound.publicText,
+    tickets=ticketModule.createTickets({items:ledger.tickets,save,canonical,verifySource,send,publicText:outbound.publicText,authorize:authorizeGroupWork,
       verifyWork:async t=>{
         await verifyTicket(t);
         if(t.jobId&&(!host.binding(t.groupId).ownerPaired||await canonical(t.botId,t.sessionId)!==t.sessionId))throw Error('工作事项配对已变化');
@@ -555,7 +609,7 @@ async function startBridge(cindy){
     await debounce;await guard(s,e);
     return {...media,decision};
   }
-  const qqProofs={};
+
   const offerGeneration=crypto.randomUUID(), activeReaders=new Map();
   function pendingFormat(e,s,room){
     const held=room?.forwardOffers?.[e.senderId];
@@ -610,13 +664,16 @@ async function startBridge(cindy){
     for(const [index,part] of reply.parts.entries()){
       const receipt=receipts[index];
       if(receipt?.ok!==true)continue;
-      const proof={epoch:s.epoch,selfId:e.selfId};
-      if(part.reaction)qqProofs[part.reaction==='poke'?'poke':'reaction']=proof;
+      if(e.simulated)continue;
+      const proof={epoch:s.epoch,selfId:e.selfId,bindingId:s.bindingId,botId:s.botId,roomKey:e.roomKey,at:Date.now(),kind:'business'};
+      const remember=(name,value=proof)=>rememberVerification(name,value);
+      if(part.reaction)remember(part.reaction==='poke'?'poke':'reaction');
       if(receipt.partsSent&&receipt.messageIds?.length){
-        if(part.faceId!==undefined||part.spans?.some(span=>span.faceId!==undefined))qqProofs.nativeFace=proof;
-        if(part.superFaceId!==undefined||part.spans?.some(span=>span.superFaceId!==undefined))qqProofs.superFace=proof;
-        if(part.mode==='forward'&&receipt.forwarded)qqProofs.longForward=proof;
-        if(!e.groupId&&e.isOwner)qqProofs.ownerPrivate=proof;
+        if(part.faceId!==undefined||part.spans?.some(span=>span.faceId!==undefined))remember('nativeFace');
+        if(part.superFaceId!==undefined||part.spans?.some(span=>span.superFaceId!==undefined))remember('superFace');
+        if(part.mode==='forward'&&receipt.forwarded)remember('longForward');
+        if(!e.groupId&&e.isOwner&&s.taskId&&s.lane?.routeKey==='qq:dm:'+e.senderId)
+          remember('ownerPrivate',{...proof,kind:'round_trip',sessionId:s.taskId});
       }
     }
   }
@@ -666,7 +723,7 @@ async function startBridge(cindy){
       if(stored){await longNotice(e,s,'这条太长，已按原会话留档。需要阅读时请明确说要读取 '+stored.ref+'。如果里面有操作要求，请单独说明');return;}
     }
     if(turn.overCapacity||rows.some(inbound.incomplete))return requestCompleteInput(e,s);
-    if(!e.groupId&&e.isOwner&&!e.quote&&!e.forwardText&&!e.forwardTail&&(companion.stopped(e.text)||companion.finished(e.text))){
+    if(!e.groupId&&e.isOwner&&!e.quote&&!e.replyToId&&!e.forwardText&&!e.forwardTail&&(companion.stopped(e.text)||companion.finished(e.text))){
       delete room.care;void life.stopCare(companion.scopeOf(e)).catch(log);
     }
     if(kind==='smart'){
@@ -688,15 +745,19 @@ async function startBridge(cindy){
     const previous=room.care;
     const decision=kind==='smart'||(result?.index===undefined?rows.length===1:rows[result.index]===e)?result:null;
     const scene=social.interpret(turn,room,decision,Date.now(),true);
-    if(scene.silent){decisionLog(e,'group_choice','本轮不插话','skip');await save();return;}
+    if(scene.silent){
+      if(c.life.enabled&&e.groupId)life.observe(e,s,null,rows);
+      decisionLog(e,'group_choice','本轮不插话','skip');await save();return;
+    }
     e=scene.event;s=e.scope;if(hasDeliveryReceipt(e))return;await guard(s,e);
     if(inbound.incomplete(e))return requestCompleteInput(e,s);
     evolution.observe(room,e,Date.now());
     if(c.life.enabled&&(e.groupId||e.isOwner)){
       const selected=decision;
-      if(!e.groupId&&e.isOwner&&(companion.stopped(e.text)||selected?.resolved===true)) life.cancel(e,s);
+      const care=companion.careDecision(e,selected,previous,Date.now());
+      if(care.close) life.cancel(e,s);
       try{
-        if(!(!e.groupId&&companion.followupRequest(e.text,Date.now()))&&classifyEmotion(e,scene,room,previous,selected,c)){
+        if(!care.close&&!care.next&&!companion.nicknameRequest(e)&&classifyEmotion(e,scene,room,previous,selected,c)){
           const prior=await rpc('emotion/read',{scope:companion.scopeOf(e),memberId:e.senderId});
           companion.project(scene,prior,Date.now());
         }else await companion.update({rpc,scene,room,result:selected,previous,traceId:e.traceId});
@@ -723,7 +784,10 @@ async function startBridge(cindy){
     e.stickerRequested=rows.some(row=>row.senderId===e.senderId&&social.wantsSticker(row));
     const allowSticker=mode==='natural'||mode==='requested'&&e.stickerRequested;
     const longFormat=format?{choice:format,allowForward:format==='forward'}:undefined;
-    const built=await context.build({...turn,event:e,social:scene,linkPreviews,longFormat,allowSticker},c,rpc);
+    const directWork=turn.rows.length===1&&e.groupId&&e.at&&!e.quote&&!e.replyToId&&!e.forwardText&&!e.forwardTail&&!e.hasAttachment&&
+      c.groupPolicies[e.groupId]?.feedbackEnabled!==false&&await authorizeGroupWork({groupId:e.groupId,selfId:e.selfId,
+        bindingId:s.bindingId,botId:s.botId,createdAt:Date.now(),requesterId:e.senderId,sources:[{text:e.text}]},e,s,rows);
+    const built=await context.build({...turn,event:e,social:scene,linkPreviews,longFormat,allowSticker,directWork:directWork?.kind},c,rpc);
     if(!built)return requestCompleteInput(e,s);
     const {input,choices,data}=built;
     decisionLog(e,'group_context','本群近期 '+(data.recent?.length||0)+' 条 · 记忆 '+(data.memory?.length||0)+' 条 · 表情候选 '+choices.length+' 张','reply',
@@ -791,9 +855,10 @@ async function startBridge(cindy){
       if(social.wantsSticker(e)&&choices.length) reply.parts=[{stickerId:choices[0].id}];
       else reply.parts=[{text:social.wantsSticker(e)?'这次没找到合适的表情包。':'我没接住这句，能再说具体点吗？'}];
     }
-    if(reply.feedback && !e.formatContinuation && e.directed && !e.forwardText && !e.quote?.text && c.groupPolicies[e.groupId]?.feedbackEnabled!==false){
+    if((reply.feedback||directWork) && !e.formatContinuation && e.directed && !e.forwardText && !e.quote?.text && c.groupPolicies[e.groupId]?.feedbackEnabled!==false){
       const kind=result?.confidence>=.85&&Object.hasOwn(workLabels,result.workKind)?result.workKind:undefined;
-      const ticket=await tickets.propose(e,s,reply.feedback,turn.coalesced?rows:[e],kind);
+      const ticket=await tickets.propose(e,s,directWork?workLabels[directWork.kind==='draw'?'image':'search']:reply.feedback,turn.coalesced?rows:[e],kind);
+      if(ticket?.authority&&ticket.status!=='pending_review')return;
       if(ticket?.progressRequired)reply={parts:[{text:'我先记下这件事，等主人放行后再'+workLabels[ticket.workKind]}]};
     }
     if(!reply.parts.length){
@@ -815,6 +880,7 @@ async function startBridge(cindy){
     }
     if(archive)await saveLong(e,archive.ref,archive.text,'delivered');
     confirmQQ(e,s,reply,receipts);
+    if(c.life.enabled)organizer.queue();
     await rememberOffer(e,s,room,reply,receipts);
     timing.end=Date.now();evolution.sent(room,e,Date.now());social.sent(room,reply.parts,Date.now(),e.selfId);await save();
     await note(e,timing.recovered?'已按本轮回执找回，QQ 已接受':'QQ 已接受回复');stats.add(kind,timing);if(reply.voice) stats.add('voice',timing);
@@ -899,10 +965,24 @@ async function startBridge(cindy){
     const records=ledger.tickets.map(({proof,sessionId,...t})=>t);
     const affect=history.state?.affect||{};
     const {feedUrls=[],schedule={}}=history.state||{};
+    let ownerTest;
+    try{if(raw.connected&&raw.loggedIn&&raw.selfId)ownerTest=await ownerWorkScope(host.pin({selfId:raw.selfId}),true);}catch{ /* Unpaired. */ }
     const qqCapability=(name,ready,reason,blocked)=>{
       if(!ready)return {available:false,state:'unavailable',reason:blocked};
-      const proof=qqProofs[name];
-      if(proof?.epoch===epoch&&proof.selfId===raw.selfId)return {available:true,state:'supported',reason:'已收到当前绑定的 QQ 接口回执'};
+      const proofs=Object.entries(ledger.qqVerification??{}).filter(([key,proof])=>key.startsWith(name+':')&&proof.selfId===raw.selfId)
+        .map(([,proof])=>proof).sort((a,b)=>b.at-a.at);
+      for(const proof of proofs){
+        try{
+          const scope=lifeScope(proof.roomKey);
+          const matched=name==='ownerPrivate'?ownerTest&&verificationKey(ownerTest)===verificationKey(proof):
+            scope.bindingId===proof.bindingId&&scope.botId===proof.botId&&
+              (proof.roomKey.startsWith('group:')?groups.some(group=>group.groupId===proof.roomKey.slice(6)&&group.canReply):
+                ownerTest?.roomKey===proof.roomKey);
+          if(matched)return {available:proof.kind!=='send_only',state:proof.kind==='send_only'?'pending_real_host':'supported',
+            verifiedAt:proof.at,verification:proof.kind,scope:proof.roomKey.startsWith('group:')?'原群':'主人私聊',
+            reason:proof.kind==='send_only'?'QQ 已接受验证消息，等待主人私聊双向回传':'已收到当前绑定的 QQ 接口回执'};
+        }catch{ /* The original binding is no longer available. */ }
+      }
       return {available:false,state:'pending_real_host',reason};
     };
     let ownerPaired=false;
@@ -914,8 +994,9 @@ async function startBridge(cindy){
       oneBotConnection:raw.connected&&raw.loggedIn&&raw.selfId?
         {available:true,state:'supported',reason:'当前 OneBot 已连接并返回登录身份。'}:
         {available:false,state:'unavailable',reason:'需连接 OneBot 并取得当前账号的登录状态。'},
-      ownerPrivate:qqCapability('ownerPrivate',runtime.canReply&&ownerPaired&&c.ownerUins.length&&c.allowOwnerPrivate,
+      ownerPrivate:{...qqCapability('ownerPrivate',runtime.canReply&&ownerPaired&&c.ownerUins.length&&c.allowOwnerPrivate,
         '已核对主人 QQ 配置和伙伴配对，等待真实私聊回传','需登录 QQ、配置主人号码并配对主人私聊'),
+        canVerify:!!ownerTest&&!ledger.qqVerification?.['attempt:'+verificationKey(ownerTest)]},
       nativeFace:qqCapability('nativeFace',runtime.canReply&&(groupReply||ownerPaired&&c.allowOwnerPrivate&&c.ownerUins.length),
         '已接入 OneBot 原生表情段，等待真实 QQ 收发','需启用群回复或已配对的主人私聊'),
       superFace:qqCapability('superFace',c.carrier==='llbot'&&runtime.canReply&&(groupReply||ownerPaired&&c.allowOwnerPrivate&&c.ownerUins.length),
@@ -974,6 +1055,26 @@ async function startBridge(cindy){
   }
   async function action(name,p){
     await boot();
+    if(name==='capability.check')return rpc('runtime/check');
+    if(name==='capability.verify_owner'){
+      if(p.confirmed!==true)throw Error('请确认只发送一条验证私聊');
+      return verifyOwnerPrivate();
+    }
+    if(['work_grants.list','work_grants.put','work_grants.revoke'].includes(name)){
+      const groupId=p.groupId,c=config(),group=c.groupPolicies[groupId];
+      if(!group||!['mention','smart'].includes(group.mode)||group.frontendTriageOnly)throw Error('请先启用这个群的伙伴回复');
+      const scope=lifeScope('group:'+groupId);
+      const pin=host.pin({selfId:scope.selfId,groupId});
+      // The settings page owns this operation. Verify the current owner pairing
+      // before changing a grant, and recheck the group binding before storing it.
+      await ownerWorkScope(host.pin({selfId:scope.selfId}));
+      await host.guard(pin);
+      if(config()!==c||JSON.stringify(scope)!==JSON.stringify(lifeScope(scope.roomKey)))throw Error('群绑定已变化');
+      const target={...scope,groupId};
+      if(name==='work_grants.put'){workGrants.put(ledger,target,p);await save();}
+      if(name==='work_grants.revoke'){workGrants.revoke(ledger,target,p.id);await save();}
+      return {items:workGrants.list(ledger,target)};
+    }
     if(name==='life.organized'){
       const epoch=host.snapshot().epoch, current=config();
       const results=await Promise.all(lifeRooms().map(async scope=>{
@@ -1280,7 +1381,9 @@ async function startBridge(cindy){
           if(!msg.callId||identity.task_kind==='plugin_task'||t.sessionId!==session||await canonical(t.botId,session)!==session)
             throw Error('只可查询已获准的事项');
           ticketModule.ticketText(t);
+          if(t.authority&&t.authority.kind!=='search')throw Error('工单未授权公开搜索');
           const query=typeof msg.args.query==='string'?msg.args.query.trim():'';
+          if(t.authority&&query!==t.authority.brief)throw Error('搜索词须与本次授权的原文一致');
           const found=await research.run(t,query,msg.callId,msg.tool);
           changed();return found;
         });

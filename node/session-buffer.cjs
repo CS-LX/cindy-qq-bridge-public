@@ -190,6 +190,8 @@ class SessionBuffer {
       ...(quote?.textTruncated ? {quote:{textTruncated:true}} : quote ? {quote: {senderName: clip(quote.senderName, 100), ...(qqId(quote.senderId) ? {senderId: qqId(quote.senderId)} : {}), text: clip(quote.text, 1000),
         images: Array.isArray(quote.images) ? quote.images.slice(0, 8) : [], ...compactMedia(quote)}} : {}),
       ...(replyToId ? {replyToId} : {}),
+      ...(event.at===true&&!simulated?{at:true}:{}),
+      ...(event.hasAttachment===true?{hasAttachment:true}:{}),
       ...(links?.length ? {links: links.slice(0, 3)} : {}), ...(reactions?.length ? {reactions: reactions.slice(0, 100)} : {}),
       ...(simulated ? {simulated: true} : {})};
     const stored = incomplete(event) ? historyMessage(message) : message;

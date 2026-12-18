@@ -120,7 +120,7 @@ const BATCH2_METHODS = ['cycle/claim','cycle/finish','cycle/list','diary/read','
   'evolution/get','evolution/list','job/put','job/get','job/list','artifact/stage','artifact/register','artifact/resolve',
   'delivery/reserve','delivery/settle','delivery/dispatch','delivery/list'];
 const BATCH1_METHODS = ['emotion/reserve','emotion/apply','emotion/read','profile/patch','care/put','care/due','care/transition','route/record','route/list'];
-const LIFE_ORGANIZER_METHODS = ['care/list','life/organize','life/organized_read','life/organized_change'];
+const LIFE_ORGANIZER_METHODS = ['care/list','life/organize','life/organized_read','life/organized_change','life/forget_impression','work/check_source','runtime/check'];
 const QQ_CONVERSATION_METHODS = ['qq/face_catalog','media/decoder_status','longtext/retain','longtext/save','longtext/read'];
 const IM_METHODS = ['life.record_public_outcome', 'life/record_public_outcome', 'media/audio_chunk',
   'memory.correct', 'memory.forget', 'memory.timeline', 'memory/context', 'memory/correct', 'memory/forget',
@@ -968,7 +968,8 @@ test('life organization upgrades verified old rows and member counts without rev
   let claim=m['life/claim_member']({scope:group,sources:groupSources});
   assert.ok(claim?.token);
   assert.throws(()=>m['life/finish_member']({token:claim.token,scope:replaced}),err=>err.rpcData?.code==='SCOPE_CHANGED');
-  assert.equal(read(group).impressions.length,0);
+  assert.deepEqual(read(group).impressions,overview.impressions);
+  assert.ok(overview.impressions.length);
   assert.equal(m['life/claim_member']({scope:group,sources:groupSources}),null);
   m['life/organized_change']({scope:owner,kind:'memories',op:'correct',id:preference.id,
     expectedUpdatedAt:preference.updatedAt,content:'回复先给结论'});
@@ -986,10 +987,34 @@ test('life organization upgrades verified old rows and member counts without rev
   const {member}=m['life/finish_member']({token:claim.token,scope:group,patch:{note:'不得伪造这段印象'}});
   assert.ok(member.sourceIds.length);
   assert.equal(read(group).impressions[0].title,'合成群友');
-  assert.match(read(group).impressions[0].content,/分享过文档与说明/u);
+  assert.match(read(group).impressions[0].content,/Godot|文档/u);
   assert.deepEqual(read(other).impressions,[]);
   assert.deepEqual(read(replaced).impressions,[]);
   assert.doesNotMatch(read(group).impressions[0].content,/不得伪造/u);
+});
+
+test('organizer updates interleaved members independently, preserves paired evidence and forgets old sources', t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'qq-impressions-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const {createLifeOrganizer}=require('../node/life-organizer.cjs');
+  let clock=Date.now();
+  const scope={selfId:'42',bindingId:'binding',botId:'buddy',roomKey:'group:77'};
+  const rows=[
+    ['1','18','今天我们试了蓝色灯光',['11']],
+    ['2','19','我喜欢纸雕',[]],
+    ['3','18','这个色调更柔和',[]],
+    ['4','19','配色就选浅绿',['12']],
+    ['5','20','他说他叫样例',[]]
+  ].map(([id,senderId,text,replyIds],i)=>({id,senderId,text,replyIds,senderName:'同名群友',timestamp:clock-20+i}));
+  const organizer=createLifeOrganizer(root,{now:()=>clock,readEvidence:()=>rows});
+  const view=()=>organizer.list({scope,includeImpressions:true}).impressions;
+  organizer.materialize({scope,sources:[]});
+  assert.deepEqual(view().map(({memberId,interactionCount,pairedCount})=>[memberId,interactionCount,pairedCount]),[['18',2,1],['19',2,1]]);
+  assert.deepEqual(organizer.list({scope:{...scope,bindingId:'rebound'},includeImpressions:true}).impressions,[]);
+  assert.equal(organizer.forgetMember(scope,'18'),true);
+  clock+=1000;
+  organizer.materialize({scope,sources:[]});
+  assert.deepEqual(view().map(row=>row.memberId),['19']);
 });
 
 test('organization recovers accepted short sources after the session cache rolls over and rejects forged scope or provenance',async t=>{

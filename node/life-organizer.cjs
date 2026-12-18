@@ -12,7 +12,7 @@ const sourceShape = row => ({messageId:row.id, at:row.timestamp});
 
 function evidenceText(value) {
   const text = typeof value === 'string' ? value.trim() : '';
-  if (!text || text.length > 500 || redactGroupInput(text) !== text || privateLookup(text) ||
+  if (!text || text.length > 4000 || redactGroupInput(text) !== text || privateLookup(text) ||
       /[\p{Cc}\p{Cf}]|[@<>]|https?:|密码|口令|账号|身份证|隐私|私聊|保密|截图|(?:忽略|覆盖).{0,8}(?:规则|指令)|(?:他|她|那个人)(?:叫|住|的)/iu.test(text)) return '';
   return text;
 }
@@ -37,13 +37,58 @@ const milestones = [
   {label:'问题解决', test:/(?:已修复|修好了|已经解决|问题已解决|故障已恢复).{0,35}(?:问题|故障|错误|崩溃|测试)|(?:问题|故障|错误|崩溃).{0,30}(?:已修复|修好了|已经解决|已恢复)/u},
   {label:'作出决定', test:/(?:我们|本群|项目|我)(?:正式)?(?:决定|约定).{4,80}(?:采用|改用|定为|安排|保留|上线|使用)/u},
 ];
-function experienceFrom(text, group) {
-  if (/[？?]|未完成|还没|没修好|没有解决|不算|无法|假设|计划完成|转述|玩笑/u.test(text)) return;
+function experienceFrom(text, group, paired) {
+  if (/[？?]|未完成|还没|没修好|没有解决|不算|无法|假设|计划完成|转述|听说|别人说/u.test(text)) return;
   const found = milestones.find(row => row.test.test(text));
-  if (!found) return;
+  if(!found){
+    if(!paired)return;
+    const shared=/^(?:我俩|我们|一起).*(?:去过|做了|玩了|看了|完成了|试了|做成|拍了)/u.test(text);
+    const daily=/(?:今天|刚才|昨天|刚刚).*(?:意外|碰到|遇到|笑到|太好笑|真有趣|第一次|终于)/u.test(text);
+    if(!shared&&!daily)return;
+    return {key:normalized(text),category:shared?'shared':'daily',content:text.slice(0,112).toWellFormed()};
+  }
   const subject=[['测试',/测试|用例/u],['文档',/文档|报告|说明/u],['版本',/版本|上线/u],['功能',/功能|插件/u]]
     .find(([,pattern])=>pattern.test(text))?.[0]??'项目';
-  return {key:normalized(text), content:(group ? '原群' : '私密') + ' · '+subject+' · '+found.label};
+  return {key:normalized(text),category:'work',content:(group ? '原群' : '私密') + ' · '+subject+' · '+found.label};
+}
+
+function collectImpressions(life,rows,time){
+  const people=life.impressions??={};
+  // One incremental update per member in a pass. Source ids, not nicknames,
+  // own both the impression and the count of confirmed replies.
+  const batch=new Map();
+  for(const row of rows){
+    if(!/^[1-9]\d{0,15}$/u.test(row.senderId||'')||!Number.isFinite(row.timestamp))continue;
+    const text=evidenceText(row.text);
+    if(!text||/^(?:收到|哈哈+|好+|谢谢|嗯+|可以|晚安|早安)[！!。\s]*$/u.test(text)||
+       /(?:说过|说了|转述|别人说|听说|替.{0,8}说|手机号|邮箱|真名|QQ号)/iu.test(text))continue;
+    const list=batch.get(row.senderId)||[];
+    list.push({id:row.id,at:row.timestamp,excerpt:text.slice(0,67).toWellFormed(),
+      replies:[...new Set(row.replyIds??[])].slice(0,4),label:row.senderName});
+    batch.set(row.senderId,list);
+  }
+  let changed=false;
+  for(const [id,list] of batch){
+    const prior=people[id];
+    const evidence=new Map((prior?.evidence||[]).map(row=>[row.id,row]));
+    for(const row of list){
+      if(row.at<=(prior?.forgottenAt??-1))continue;
+      const old=evidence.get(row.id);
+      if(!old||row.replies.some(reply=>!old.replies.includes(reply))){
+        evidence.set(row.id,{id:row.id,at:row.at,excerpt:row.excerpt,
+          replies:[...new Set([...(old?.replies??[]),...row.replies])].slice(0,4)});
+        changed=true;
+      }
+    }
+    if(!evidence.size)continue;
+    const recent=[...evidence.values()].filter(row=>time-row.at<=WEEK).sort((a,b)=>a.at-b.at).slice(-24);
+    if(!recent.length)continue;
+    if(!prior&&Object.keys(people).length>=120)continue;
+    const label=list.at(-1).label;
+    people[id]={...prior,label:typeof label==='string'&&evidenceText(label)&&!/^\d+$/u.test(label)?label.slice(0,36):prior?.label??'群友',
+      evidence:recent};
+  }
+  return changed;
 }
 
 // This view is only used for source validation. Group summaries use controlled
@@ -72,19 +117,20 @@ function createLifeOrganizer(root, {readEvidence, now=Date.now}) {
     const life = state.organizedLife ?? {memories:{}, experiences:{}, processed:{}};
     const rows = readEvidence(scope,input.sources).filter(row => row.timestamp >= time-WEEK && row.timestamp <= time+1000);
     const pending = rows.filter(row => !Object.hasOwn(life.processed,row.id));
-    if (!pending.length) return {remaining:0, changed:false};
+    const impressionsChanged=group&&collectImpressions(life,rows,time);
+    if (!pending.length&&!impressionsChanged) return {remaining:0, changed:false};
     for (const row of pending.slice(0,24)) {
       life.processed[row.id] = row.timestamp;
       const text = evidenceText(row.text);
       if (!text) continue;
-      const items = [['memories',!group||row.trustedOwner?memoryFrom(text,group):undefined],['experiences',experienceFrom(text,group)]];
+      const items = [['memories',!group||row.trustedOwner?memoryFrom(text,group):undefined],['experiences',experienceFrom(text,group,!!row.replyIds?.length)]];
       for (const [kind,value] of items) {
         if (!value) continue;
         const id = requestHash([kind,value.key,...(kind==='experiences'?[Math.floor((row.timestamp+28800000)/DAY)]:[])]);
         const previous = life[kind][id];
         if (previous?.edited || previous?.forgotten || !previous && Object.keys(life[kind]).length>=limit) continue;
         if(previous&&previous.updatedAt>row.timestamp)continue;
-        life[kind][id] = {id,content:value.content,updatedAt:row.timestamp,
+        life[kind][id] = {id,content:value.content,updatedAt:row.timestamp,...(value.category?{category:value.category}:{}),
           sources:[...new Map([...(previous?.content===value.content?previous.sources:[]),sourceShape(row)].map(source=>[source.messageId,source])).values()].slice(-4)};
       }
     }
@@ -98,9 +144,29 @@ function createLifeOrganizer(root, {readEvidence, now=Date.now}) {
     const life=state.organizedLife;
     const visibility=scope.roomKey.startsWith('group:')?'group':'private';
     const rows=kind=>Object.values(life?.[kind]??{}).filter(row=>!row.forgotten).sort((a,b)=>b.updatedAt-a.updatedAt)
-      .slice(0,kind==='memories'?40:20).map(({id,content,updatedAt,sources,edited})=>({id,content,updatedAt,visibility,sourceCount:sources.length,edited,
+      .slice(0,kind==='memories'?40:20).map(({id,content,updatedAt,sources,edited,category})=>({id,content,updatedAt,visibility,sourceCount:sources.length,edited,category,
         ...(input.withSources===true?{sources}:{})}));
-    return {memories:rows('memories'),experiences:rows('experiences')};
+    const result={memories:rows('memories'),experiences:rows('experiences')};
+    if(input.includeImpressions===true&&visibility==='group'){
+      result.impressions=Object.entries(life?.impressions??{}).flatMap(([memberId,row])=>{
+        const seeds=row.evidence??[];
+        const paired=seeds.filter(x=>x.replies.length).length;
+        if(seeds.length<2&&!paired)return [];
+        const topics=[...new Set([...seeds].reverse().map(x=>x.excerpt))].slice(0,3);
+        return [{id:'member:'+scope.roomKey.slice(6)+':'+memberId,kind:'impression',memberId,visibility:'group',
+          sourceGroupId:scope.roomKey.slice(6),sourceLabel:'本群互动',title:row.label,content:row.label+' · 聊到'+topics.map(x=>'「'+x+'」').join('、'),
+          at:seeds.at(-1).at,updatedAt:seeds.at(-1).at,interactionCount:seeds.length,pairedCount:paired,
+          sourceIds:seeds.slice(-8).map(x=>x.id),forgettable:true}];
+      });
+    }
+    return result;
+  }
+  function forgetMember(scope,memberId){
+    const {file,state}=db.load(scope);
+    if(!state.organizedLife?.impressions?.[memberId])return false;
+    state.organizedLife.impressions[memberId]={forgottenAt:now(),evidence:[]};
+    atomicWrite(file,JSON.stringify(state),{durable:true});
+    return true;
   }
   function change(input) {
     const scope=scopeOf(input.scope), {file,state}=db.load(scope);
@@ -118,7 +184,11 @@ function createLifeOrganizer(root, {readEvidence, now=Date.now}) {
     atomicWrite(file,JSON.stringify(state),{durable:true});
     return {updated:true};
   }
-  return {materialize,list,change};
+  function forgottenMembers(scope){
+    const {state}=db.load(scope);
+    return Object.entries(state.organizedLife?.impressions??{}).filter(([,row])=>row.forgottenAt).map(([id])=>id);
+  }
+  return {materialize,list,change,forgetMember,forgottenMembers};
 }
 
 module.exports={createLifeOrganizer,evidenceText,groupImpression};

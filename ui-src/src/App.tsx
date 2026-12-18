@@ -287,7 +287,7 @@ export function App() {
           ) : tab === 'companion' ? (
             <CompanionWorkView snap={snap} onTicketAction={handleTicketAction} />
           ) : tab === 'capabilities' ? (
-            <CapabilitiesView companion={snap.companion} />
+            <CapabilitiesView companion={snap.companion} refresh={refresh} />
           ) : (
             <SettingsView
               snap={snap}

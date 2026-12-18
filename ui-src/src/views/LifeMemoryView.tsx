@@ -37,7 +37,6 @@ function isMeaningfulPerson(item: MemoryTimelineItem): boolean {
   const title = (item.title || '').trim();
   const content = (item.content || '').trim();
   if (!content || content === title) return false;
-  if (content.length < 8) return false;
   return true;
 }
 
@@ -102,20 +101,21 @@ export function LifeMemoryView({ snap, onRefresh, onToast }: LifeMemoryViewProps
       else if (item.kind === 'event') events.push(item);
       else docs.push(item);
     }
-    const known = new Set(people.map(row=>row.id));
+    const known = new Map(people.map(row=>[row.id,row]));
     for (const [,records] of organized.rooms) {
       for (const impression of records.impressions ?? []) {
-        if (known.has(impression.id) || query.trim() && !impression.content.toLowerCase().includes(query.trim().toLowerCase())) continue;
-        people.push(impression);
-        known.add(impression.id);
+        if (query.trim() && !impression.content.toLowerCase().includes(query.trim().toLowerCase())) continue;
+        known.set(impression.id,impression);
       }
     }
-    const meaningful = people.filter(isMeaningfulPerson);
+    const sortedPeople=[...known.values()].sort((a,b)=>b.at-a.at);
+    const meaningful = sortedPeople.filter(isMeaningfulPerson);
+    const categories={daily:'日常趣事',shared:'共同经历',work:'工作成果'};
     const organizedItems = (kind: 'memories' | 'experiences') => organized.rooms.flatMap(([roomKey, records]) =>
       records[kind].filter(row => !query.trim() || row.content.toLowerCase().includes(query.trim().toLowerCase())).map((row): MemoryTimelineItem => ({
         id: roomKey + '/' + row.id,
         kind: kind === 'memories' ? 'memory' : 'event',
-        title: kind === 'memories' ? row.content : '互动记录',
+        title: kind === 'memories' ? row.content : row.category?categories[row.category]:'互动记录',
         content: row.content,
         sourceLabel: (row.visibility === 'group'
           ? '仅原群 · ' + (snap.groups.find(group=>group.groupId===roomKey.slice(6))?.groupName || '来源群')
@@ -127,11 +127,11 @@ export function LifeMemoryView({ snap, onRefresh, onToast }: LifeMemoryViewProps
         organized: { id: row.id, kind, roomKey, updatedAt: row.updatedAt },
       }))).sort((a,b) => b.at - a.at);
     return {
-      familiarPeople: showUnfamiliar ? people : meaningful,
-      unfamiliarCount: people.length - meaningful.length,
+      familiarPeople: showUnfamiliar ? sortedPeople : meaningful,
+      unfamiliarCount: sortedPeople.length - meaningful.length,
       docAndDiaryItems: [...docs, ...organizedItems('memories').filter(row => !docs.some(doc => doc.visibility === row.visibility && doc.content === row.content))]
         .sort((a,b) => b.at - a.at),
-      eventItems: events,
+      eventItems: events.filter(row=>row.eventKind==='work'),
       experiences: organizedItems('experiences'),
       followups: organized.rooms.flatMap(([roomKey, records]) => records.care.map(item => ({roomKey,item}))),
     };
@@ -389,7 +389,7 @@ export function LifeMemoryView({ snap, onRefresh, onToast }: LifeMemoryViewProps
                         />
                         <div className="min-w-0 flex-1">
                           <div className="text-[12.5px] font-semibold text-[var(--c-ink)] truncate">{person.title}</div>
-                          <div className="text-[10.5px] text-[var(--c-ink-3)] truncate">{person.sourceLabel}</div>
+                          <div className="text-[10.5px] text-[var(--c-ink-3)] truncate">{person.sourceLabel}{person.interactionCount !== undefined && ` · ${person.interactionCount} 次互动 · ${person.pairedCount ?? 0} 次双向`}</div>
                         </div>
                       </div>
                       <p className="m-0 text-[11.5px] text-[var(--c-ink-2)] leading-snug line-clamp-2 min-h-[30px]">
@@ -478,16 +478,16 @@ export function LifeMemoryView({ snap, onRefresh, onToast }: LifeMemoryViewProps
                 <div className="mac-card p-3 grid gap-1.5">
                   {experiences.slice(0,6).map(item => (
                     <button key={item.id} type="button" className="text-left text-[13px] py-1.5" onClick={() => setInspecting(item)}>
-                      <span className="block text-[11px] text-[var(--c-ink-3)]">{item.sourceLabel}</span>
+                      <span className="block text-[11px] text-[var(--c-ink-3)]">{item.title} · {item.sourceLabel}</span>
                       {item.content}
                     </button>
                   ))}
                 </div>
               ) : <p className="text-[12px] text-[var(--c-ink-3)]">{readFailed ? '自动经历读取失败。' : '暂无符合条件的私密或原群经历。'}</p>}
-              <div className="my-2 text-[12px] font-medium text-[var(--c-ink-2)]">已验收的公开经历</div>
+              <div className="my-2 text-[12px] font-medium text-[var(--c-ink-2)]">已验收的公开工单</div>
               <div className="mac-card overflow-hidden">
                 {eventItems.length === 0 ? (
-                  <EmptyState icon={<Sparkles className="h-5 w-5" style={{ color: 'var(--c-blue)' }} />} title="暂无近期公开经历" description="完成公开回执或重要群互动后会按时间归档。" />
+                  <EmptyState icon={<Sparkles className="h-5 w-5" style={{ color: 'var(--c-blue)' }} />} title="暂无已验收的公开工单" description="完成工单验收后会按时间归档。" />
                 ) : (
                   <div className="divide-y divide-[var(--c-hairline)]">
                     {eventItems.slice(0, 6).map((ev) => (

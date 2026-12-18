@@ -292,6 +292,10 @@ export interface MemoryTimelineItem {
   at: number;
   editable?: boolean;
   forgettable?: boolean;
+  eventKind?: string;
+  interactionCount?: number;
+  pairedCount?: number;
+  sourceIds?: string[];
   organized?: { id: string; roomKey: string; kind: 'memories' | 'experiences'; updatedAt: number };
 }
 
@@ -301,6 +305,7 @@ export interface OrganizedRecord {
   updatedAt: number;
   visibility: 'group' | 'private';
   sourceCount: number;
+  category?:'daily'|'shared'|'work';
   edited?: boolean;
 }
 
@@ -422,7 +427,8 @@ export interface Page<T> {
 }
 
 export type IntegrationName = 'harness' | 'creative' | 'media' | 'search' | 'schedule' | 'orca' | 'evolution';
-export type Availability = {available:boolean;state?:'supported'|'pending_real_host'|'unavailable';reason?:string};
+export type Availability = {available:boolean;state?:'supported'|'pending_real_host'|'unavailable';reason?:string;
+  verifiedAt?:number;verification?:'send_only'|'round_trip'|'business';scope?:string;canVerify?:boolean};
 
 export type EmotionDecisionModel = {model:string;providerId:string};
 export type DecisionDirectory = {status:string;items:Array<EmotionDecisionModel & {

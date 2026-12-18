@@ -24,6 +24,7 @@ import { PersonaSettings } from '../components/PersonaSettings';
 import { EmotionModelSetting } from '../components/EmotionModelSetting';
 import { Dropdown, hourOptions } from '../components/Dropdown';
 import { AboutOpenSource } from '../components/AboutOpenSource';
+import { WorkGrants } from '../components/WorkGrants';
 
 interface SettingsViewProps {
   snap: AppSnapshot;
@@ -690,6 +691,7 @@ export function SettingsView({
           </div>
         ) : null}
       </div>
+      <WorkGrants groups={snap.groups} />
       <AboutOpenSource />
     </div>
   );

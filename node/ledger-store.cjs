@@ -7,7 +7,7 @@ const {atomicWrite, RPC_BYTES, qqId, record} = require('./session-buffer.cjs');
 const {expect, fault, millis, scopeOf, shape, token} = require('./scoped-state.cjs');
 
 const LEDGER_BYTES = RPC_BYTES - 8 * 1024;
-const roots = ['tickets','quota','deliveries','social','life','memoryResets','jobs','vision','nativeAttempts'];
+const roots = ['tickets','quota','deliveries','social','life','memoryResets','jobs','vision','nativeAttempts','workGrants','qqVerification'];
 const lifeKeys = ['rooms','events','cycles','next','period','evidence','last','discoveryReleases',
   'diaryChecked','diaryDate','reminded','reviewDate','latestReview'];
 const forbidden = new Set(['__proto__','constructor','prototype']);
@@ -43,6 +43,34 @@ function validateLedger(value) {
   shape(value,roots);
   const {tickets,quota,deliveries,social,life,memoryResets,jobs,vision} = value;
   if (tickets !== undefined) expect(Array.isArray(tickets) && tickets.every(record));
+  if (value.workGrants !== undefined) {
+    expect(Array.isArray(value.workGrants)&&value.workGrants.length<=120);
+    const ids=new Set();
+    for(const grant of value.workGrants){
+      shape(grant,['id','selfId','bindingId','botId','groupId','memberId','kind','createdAt','expiresAt']);
+      expect(token(grant.id)&&!ids.has(grant.id)&&qqString(grant.groupId)&&qqString(grant.memberId)&&
+        ['search','draw'].includes(grant.kind)&&millis(grant.createdAt)&&millis(grant.expiresAt)&&
+        grant.expiresAt>grant.createdAt&&grant.expiresAt-grant.createdAt<=30*86400000);
+      scopeOf({...Object.fromEntries(['selfId','bindingId','botId'].map(key=>[key,grant[key]])),roomKey:'group:'+grant.groupId});
+      ids.add(grant.id);
+    }
+  }
+  if(value.qqVerification!==undefined){
+    expect(record(value.qqVerification)&&Object.keys(value.qqVerification).length<=120);
+    for(const [key,proof] of Object.entries(value.qqVerification)){
+      shape(proof,['selfId','bindingId','botId','roomKey','sessionId','at','kind','epoch']);
+      const scope=scopeOf(Object.fromEntries(['selfId','bindingId','botId','roomKey'].map(field=>[field,proof[field]])));
+      const prefix=key.split(':')[0];
+      expect(millis(proof.at)&&(proof.epoch===undefined||millis(proof.epoch))&&
+        key===prefix+':'+JSON.stringify([scope.selfId,scope.bindingId,scope.botId,scope.roomKey,proof.sessionId||'']));
+      if(prefix==='attempt'||prefix==='ownerPrivate'){
+        expect(scope.roomKey.startsWith('private:')&&token(proof.sessionId)&&
+          (prefix==='attempt'?['unknown','send_only']:['send_only','round_trip']).includes(proof.kind));
+      }else{
+        expect(['nativeFace','superFace','longForward','poke','reaction'].includes(prefix)&&proof.kind==='business'&&proof.sessionId===undefined);
+      }
+    }
+  }
   for (const container of [quota,deliveries,social,life,memoryResets,jobs,vision]) {
     expect(container === undefined || record(container));
   }

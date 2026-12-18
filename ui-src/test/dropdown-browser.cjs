@@ -38,6 +38,17 @@ const server = http.createServer(async (req, res) => {
     actions.push({action,payload});
     let data = {items:[]};
     if (action === 'get_state') data = snapshot;
+    if (action === 'capability.check') data = {connected:true,loggedIn:true};
+    if (action === 'capability.verify_owner') {
+      assert.equal(payload.confirmed,true);
+      Object.assign(snapshot.companion.capabilities.ownerPrivate,{canVerify:false,verifiedAt:Date.now(),verification:'send_only'});
+      data = {kind:'send_only'};
+    }
+    if (action.startsWith('work_grants.')) {
+      if (action==='work_grants.put') snapshot.grants=[{...payload,id:'sample-grant',active:true,expiresAt:Date.now()+86400000}];
+      if (action==='work_grants.revoke') snapshot.grants=[];
+      data = {items:snapshot.grants??[]};
+    }
     if (action === 'emotion.models') data = {status:'available',items:available};
     if (action === 'patch_config') {
       Object.assign(snapshot.config,payload.patch);
@@ -177,10 +188,12 @@ async function run() {
     for (const width of [320,880,1440]) for (const theme of ['light','dark']) {
       snapshot = structuredClone(seed);
       snapshot.config.emotionDecisionModel = {model:'test-model-a',providerId:providerA};
+      snapshot.groups=[{groupId:'1101',groupName:'合成测试群',policy:{mode:'mention'}}];
       snapshot.companion = {
         revision: 1,
         capabilities: {
           oneBotConnection: {available:true,state:'supported',reason:'本机回环已返回登录状态。'},
+          ownerPrivate: {available:false,state:'pending_real_host',reason:'等待真实私聊。',canVerify:true},
           nativeFace: {available:false,state:'pending_real_host',reason:'等待真实 QQ 回执。'},
           remoteRoutes: {available:true,state:'pending_real_host',reason:'声明可选，等待执行回执。'},
           oneshotRoutes: {available:false,state:'unavailable',reason:'宿主没有单次选模接口。'},
@@ -217,6 +230,18 @@ async function run() {
         await until(()=>evaluate("getComputedStyle(document.querySelector('main .animate-view')).opacity==='1'"),'capability transition');
         await screenshot(`capabilities-${theme}-${width}`);
       }
+      await click('只读自检');
+      await until(()=>actions.some(item=>item.action==='capability.check'),'read-only check');
+      await until(()=>evaluate('!!'+button('验证主人私聊')+' && !'+button('验证主人私聊')+'.disabled'),'verification available');
+      await click('验证主人私聊');
+      await until(()=>evaluate('!!'+button('发送这一条')),'verification consent');
+      assert.ok(!actions.some(item=>item.action==='capability.verify_owner'));
+      await click('取消');
+      await click('验证主人私聊');
+      await until(()=>evaluate('!!'+button('发送这一条')),'verification consent reopened');
+      await click('发送这一条');
+      await until(()=>actions.some(item=>item.action==='capability.verify_owner'),'owner DM confirmation');
+      assert.equal(actions.filter(item=>item.action==='capability.verify_owner').length,1);
       await click('判定轨迹');
       await until(()=>evaluate('!!'+trigger('消息来源')),'trace');
       await open('消息来源');
@@ -231,6 +256,21 @@ async function run() {
       assert.ok(await evaluate('document.activeElement==='+trigger('异常类型')));
       await click('设置');
       await until(()=>evaluate('!!'+button('选择情感分类模型')),'settings');
+      const grantSection="document.querySelector('[aria-label=群成员工具授权]')";
+      await open('授权群聊');
+      assert.ok(await fits());
+      await evaluate(option('合成测试群')+'.click()');
+      await until(()=>actions.some(item=>item.action==='work_grants.list'),'load scoped grants');
+      const member="document.querySelector('[aria-label=\"成员 QQ 号\"]')";
+      await until(()=>evaluate('!!'+member),'grant input');
+      await evaluate(`${member}.focus()`);
+      await cd('Input.insertText',{text:'1401'});
+      await click('授予');
+      await until(()=>evaluate(grantSection+".innerText.includes('授权已保存')"),'grant saved');
+      assert.equal(actions.find(item=>item.action==='work_grants.put').payload.groupId,'1101');
+      assert.ok(await evaluate("document.documentElement.scrollWidth<=innerWidth"));
+      await click('收回');
+      await until(()=>evaluate(grantSection+".innerText.includes('授权已收回')"),'grant revoked');
       await click('选择情感分类模型');
       await until(()=>evaluate('!!'+trigger('情感分类模型')),'catalog');
       await open('情感分类模型');

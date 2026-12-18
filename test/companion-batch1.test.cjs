@@ -57,25 +57,24 @@ test('profile address corrected, revoked and expired in one group, identities is
   clock.at+=91*24*hour;assert.deepEqual((await inbound(6,'嗨')).member,{});
 });
 const dm={isOwner:true,groupId:undefined,directed:false};
-test('private confiding has private evidence, can be dismissed and cannot be projected into a group',async t=>{
+test('private emotion does not schedule confiding or project owner affect into a group',async t=>{
   const {room,inbound,clock,store}=fixture(t);
   await inbound(1,'你就是废物','hurt',dm);
   const scene=await inbound(2,'你真蠢','hurt',dm);
-  assert.ok(Number.isFinite(scene.affect.missingOwner));assert.equal(room.care.kind,'confide');
-  const priv=room.care.scope;
+  assert.ok(Number.isFinite(scene.affect.missingOwner));assert.equal(room.care,undefined);
+  const priv={...scope,roomKey:'private:1401'};
   await inbound(3,'别再提了','neutral',dm);assert.equal(room.care,undefined);
   clock.at+=6*hour;assert.deepEqual(store.dueCare({scope:priv,now:clock.at,limit:10}).items,[]);
   assert.equal((await inbound(4,'嗨')).affect.missingOwner,undefined);
 });
-test('private confiding uses a real receipt, releases known failures and never retries uncertain delivery',async t=>{
+test('requested owner follow-up uses a real receipt, releases known failures and never retries uncertain delivery',async t=>{
   for(const mode of ['accepted','unknown','notSent','pressure']){
     const {inbound,clock,now,rpc,room,calls}=fixture(t);
-    await inbound(1,'你就是废物','hurt',dm);
-    const {event}=await inbound(2,'你真蠢','hurt',dm);
+    const {event}=await inbound(2,'晚点提醒我看文档','neutral',dm);
     const ledger={},life={enabled:true,proactiveDmEnabled:true,proactiveMinGapMinutes:30,dailyProactiveLimit:3,quietStartHour:23,quietEndHour:7};
     let attempts=0;
     const control=createLife({state:ledger,config:()=>({life}),now,rpc,save:async()=>{},trace:err=>{if(!err.notSent)throw err;},
-      decide:async input=>input.confide?{text:mode==='pressure'?'快哄我':'刚才我有点委屈。'}:{},
+      decide:async input=>input.privateFollowUp?{text:mode==='pressure'?'快哄我':'刚才我有点委屈。'}:{},
       contact:async()=>{attempts++;if(mode==='notSent'&&attempts===1)throw Object.assign(Error('offline'),{notSent:true});
         return [{ok:true,partsSent:1,messageIds:mode==='unknown'?[]:['501']}];}});
     control.observe(event,{...scope,taskId:'task',runId:'r',lane:{routeKey:'qq:dm:1401'}},room.care);
