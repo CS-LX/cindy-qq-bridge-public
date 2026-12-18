@@ -1,7 +1,7 @@
 {
   "name": "cindy-qq-bridge-ui",
   "private": true,
-  "version": "1.0.12-dev",
+  "version": "1.0.13-dev",
   "type": "module",
   "scripts": {
     "dev": "vite",

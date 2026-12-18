@@ -1251,6 +1251,7 @@ async function startBridge(cindy){
   }
   async function action(name,p){
     await boot();
+    if(name==='releases.open'||name==='releases.read')return rpc(name.replace('.','/'),p);
     if(name==='capability.check')return rpc('runtime/check');
     if(name==='capability.verify_owner'){
       if(p.confirmed!==true)throw Error('请确认只发送一条验证私聊');

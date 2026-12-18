@@ -207,7 +207,7 @@ function QuickSettings() {
           </MacButton>
         </div>
       </div>
-      <AboutOpenSource />
+      <AboutOpenSource showAnnouncements />
     </div>
   );
 }

@@ -16,6 +16,7 @@ import { SettingsView } from './views/SettingsView';
 import { CompanionWorkView } from './views/CompanionWorkView';
 import { CapabilitiesView } from './views/CapabilitiesView';
 import { TraceView } from './views/TraceView';
+import { ReleaseAnnouncements } from './components/ReleaseAnnouncements';
 import { version as pluginVersion } from '../../ghost.json';
 
 export function App() {
@@ -240,7 +241,8 @@ export function App() {
           </div>
 
           {/* Right: Live Connection Pill + Refresh */}
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <ReleaseAnnouncements />
             <Pill tone={isOnline ? 'green' : snap.runtime.lastError ? 'red' : 'amber'} dot pulse={isOnline}>
               {isOnline ? 'QQ 在线' : snap.runtime.connected ? '待登录' : '未连接'}
             </Pill>

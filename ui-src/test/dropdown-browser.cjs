@@ -13,6 +13,7 @@ const root = path.resolve(__dirname, '../..');
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-dropdown-'));
 const screenshotDir = process.env.QQ_DROPDOWN_SCREENSHOTS;
 const {png}=require('../../test/fixtures/review-png.cjs');
+const {createReleaseAnnouncements}=require('../../node/release-announcements.cjs');
 const manifest = JSON.parse(fs.readFileSync(path.join(root, 'ghost.json'), 'utf8'));
 const publicRepo = 'https://github.com/Rinorsi-xd/cindy-qq-bridge-public';
 const aboutUrls = [publicRepo, publicRepo + '/blob/main/LICENSE', publicRepo + '/issues'];
@@ -26,7 +27,7 @@ const directory = [
   ...Array.from({length:32}, (_, n) => ({name:'样例决策模型 '+n, model:'other-'+n, providerId:'xd', mode:'native'})),
 ];
 const sourceLabel = '示例供应商';
-let snapshot, available, actions;
+let snapshot, available, actions, releases;
 const json = (res, value) => res.writeHead(200, {'Content-Type':'application/json'}).end(JSON.stringify(value));
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
@@ -39,6 +40,8 @@ const server = http.createServer(async (req, res) => {
     actions.push({action,payload});
     let data = {items:[]};
     if (action === 'get_state') data = snapshot;
+    if (action === 'releases.open') data = releases.open(payload);
+    if (action === 'releases.read') data = releases.markRead(payload);
     if (action === 'diagnostics.traces') {
       const turn='11111111-1111-4111-8111-111111111111';
       const at=Date.now();
@@ -178,9 +181,9 @@ async function run() {
       }
       assert.deepEqual(await evaluate('window.aboutClicks'), aboutUrls);
       assert.ok(await evaluate("location.hostname === '127.0.0.1'"));
-      await evaluate(`${section}.querySelectorAll('button')[0].click()`);
+      await evaluate(`${section}.querySelector('button[aria-label="复制GitHub 仓库链接"]').click()`);
       await until(async () => await evaluate('window.copiedAboutLink') === publicRepo, 'clipboard success');
-      await evaluate(`window.rejectAboutCopy = true; ${section}.querySelectorAll('button')[2].click()`);
+      await evaluate(`window.rejectAboutCopy = true; ${section}.querySelector('button[aria-label="复制问题反馈链接"]').click()`);
       await until(() => evaluate(`(() => {
         const input = ${section}.querySelector('input[readonly]');
         return input?.value === ${JSON.stringify(aboutUrls[2])} && document.activeElement === input &&
@@ -222,9 +225,39 @@ async function run() {
       };
       available = [...directory];
       actions = [];
+      const stateDirectory=path.join(profile,'announcement-'+theme+'-'+width);
+      const prior=createReleaseAnnouncements(stateDirectory,{current:'1.0.10-dev'});
+      prior.open({version:'1.0.10-dev'});
+      prior.markRead({version:'1.0.10-dev',entry:'1.0.10-dev'});
+      releases=createReleaseAnnouncements(stateDirectory);
       await cd('Emulation.setDeviceMetricsOverride',{width,height:760,deviceScaleFactor:1,mobile:false});
       await cd('Page.navigate',{url:'http://127.0.0.1:'+server.address().port+'/ui/main-view.html?theme='+theme});
       await until(()=>evaluate('!!'+button('判定轨迹')),'navigation');
+      const announcement="document.querySelector('dialog[aria-label=\"插件版本公告\"]')";
+      const current=manifest.version;
+      await until(()=>evaluate(announcement+'?.open'),'release popup first open after skipped versions');
+      assert.ok(await evaluate(announcement+".innerText.includes('本机 "+current+"')"));
+      assert.ok(await evaluate(announcement+".innerText.includes('相较 1.0.12-dev')"));
+      assert.ok(await evaluate(`(() => {const r=${announcement}.getBoundingClientRect();
+        return r.left>=0&&r.right<=innerWidth&&r.top>=0&&r.bottom<=innerHeight})()`));
+      const currentButton=button(current);
+      await click('1.0.7-dev');
+      await until(()=>evaluate(announcement+".innerText.includes('独立源码快照未公开')"),'historical release');
+      await click('1.0.10-dev');
+      assert.ok(await evaluate('!!'+button('已读')));
+      await key('Escape');
+      await until(()=>evaluate('!'+announcement+'.open'),'announcement closed with Escape');
+      assert.ok(await evaluate("document.activeElement.innerText.includes('更新公告') && document.activeElement.innerText.includes('未读')"));
+      await cd('Page.reload');
+      await until(()=>evaluate(announcement+' && !'+announcement+'.open'),'announcement does not reappear automatically');
+      await evaluate("[...document.querySelectorAll('button')].find(el=>el.innerText.includes('更新公告')).click()");
+      await until(()=>evaluate(announcement+'?.open'),'announcement manually reopened');
+      await evaluate(currentButton+'.click()');
+      await click('标为已读');
+      await until(()=>evaluate('!!'+button('已读')),'announcement acknowledgement');
+      assert.ok(!actions.some(row=>row.action==='diary.list'));
+      await click('关闭公告');
+      assert.ok(await evaluate("document.activeElement.innerText==='更新公告'"));
       await click('工作台');
       await until(()=>evaluate("document.querySelector('main')?.innerText.includes('伙伴工作台')"),'workbench');
       assert.ok(await evaluate("!document.querySelector('main').innerText.includes('能力状态')"));
@@ -365,6 +398,11 @@ async function run() {
       await verifyAbout();
       await cd('Page.navigate',{url:'http://127.0.0.1:'+server.address().port+'/ui/settings.html?theme='+theme});
       await verifyAbout();
+      await until(()=>evaluate('!!'+button('更新公告')),'quick settings announcement entry');
+      await click('更新公告');
+      await until(()=>evaluate(announcement+'?.open'),'quick settings announcement');
+      assert.ok(await evaluate('!!'+button('已读')));
+      await click('关闭公告');
       await until(()=>evaluate('!!'+button('保存')+' && !'+button('保存')+'.disabled'),'quick settings save');
       const beforeSave = actions.filter(action => action.action === 'patch_config').length;
       await click('保存');

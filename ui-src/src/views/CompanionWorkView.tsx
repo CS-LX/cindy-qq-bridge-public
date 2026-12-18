@@ -8,7 +8,7 @@ import { Dropdown } from '../components/Dropdown';
 
 const panels = {
   knowledge: {label:'知识卡',method:'knowledge.list'},
-  diary: {label:'版本日记',method:'diary.list'},
+  diary: {label:'生活日记',method:'diary.list'},
   evolution: {label:'迭代提案',method:'evolution.list'},
   jobs: {label:'工作任务',method:'jobs.list'},
   deliveries: {label:'外发回执',method:'deliveries.list'},

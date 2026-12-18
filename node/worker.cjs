@@ -523,6 +523,7 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
   const root = path.join(home, 'qq-bot');
   if (dataDir && !path.isAbsolute(dataDir)) throw invalid('数据目录必须是绝对路径。');
   const dataRoot = path.resolve(dataDir || bridgeDirectory(home, __filename__));
+  const announcements=require('./release-announcements.cjs').createReleaseAnnouncements(dataRoot);
   let config = normalizeConfig({});
   let connectionConfigured = false;
   let life;
@@ -2062,6 +2063,8 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
     'job/put':input=>jobs.putJob(input),
     'job/get':input=>jobs.getJob(input),
     'job/list':input=>jobs.listJobs(input),
+    'releases/open':input=>announcements.open(input),
+    'releases/read':input=>announcements.markRead(input),
     'ticket_image/append':input=>ticketImages.append(input),
     'ticket_image/seal':input=>ticketImages.seal(input),
     'ticket_image/check':input=>{ticketImages.read(input);return {ok:true};},
