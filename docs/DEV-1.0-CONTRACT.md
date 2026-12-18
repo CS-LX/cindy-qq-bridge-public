@@ -15,7 +15,7 @@
 - `ghost.json`：
   - `id`: `"cindy-qq-bridge"`
   - `name`: `"QQ 伙伴通道"`（或保持 `"QQ Bot Bridge"` 视安装兼容；`imEntranceMetadata.name`: `"QQ"`）
-  - `version`: `"1.0.13-dev"`
+  - `version`: `"1.0.14-dev"`
   - `imEntrance`: `true`
   - `icon`: `"assets/qq.png"`
   - `imEntranceMetadata`: `{ "name": "QQ" }`

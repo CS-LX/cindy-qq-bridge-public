@@ -237,7 +237,8 @@ async function run() {
       const current=manifest.version;
       await until(()=>evaluate(announcement+'?.open'),'release popup first open after skipped versions');
       assert.ok(await evaluate(announcement+".innerText.includes('本机 "+current+"')"));
-      assert.ok(await evaluate(announcement+".innerText.includes('相较 1.0.12-dev')"));
+      const previous = require('../../releases.json').entries[0].previous;
+      assert.ok(await evaluate(announcement+'.innerText.includes('+JSON.stringify('相较 '+previous)+')'));
       assert.ok(await evaluate(`(() => {const r=${announcement}.getBoundingClientRect();
         return r.left>=0&&r.right<=innerWidth&&r.top>=0&&r.bottom<=innerHeight})()`));
       const currentButton=button(current);

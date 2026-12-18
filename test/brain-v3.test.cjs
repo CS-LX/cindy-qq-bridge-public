@@ -3197,28 +3197,77 @@ test('the group gets pending and approved progress before tool handoff, then the
   assert.equal(data.host('targets.send').length,1);
 });
 
+test('Windows channel final replies without progress tags seek the accepted time and send only the matched receipt',async()=>{
+  const {data,a,enter}=await nativeMemoryFixture({life:lifeOnly({enabled:false})});
+  data.taskCaps={runProgress:true};
+  await data.value('native.refresh');
+  const original=await enter('测试运行回执对应的本群回复');
+  const run=data.runs.get('run-1');
+  Object.assign(run,{acceptedAt:data.now-100,completedAt:data.now,inputMessageId:'synthetic-input',
+    execution:{instanceId:'synthetic-native',generation:3}});
+  const prefix=Array.from({length:883},(_,n)=>({id:'old-'+n,role:'assistant',content:'旧轮',createdAt:run.acceptedAt-1}));
+  const rows=[...prefix,{id:'different',role:'assistant',content:'{"bubbles":["不应外发"]}',createdAt:run.completedAt},
+    {id:'out-run-1',role:'assistant',content:'{"bubbles":["确认本轮"]}',createdAt:run.completedAt}];
+  const reads=[];
+  data.cindy.tasks.readMessages=async request=>{
+    reads.push(request);
+    assert.equal(request.taskId,original.turn.taskId);
+    assert.equal(request.lane.routeKey,'qq:group:'+a);
+    if(request.progressForRun)return {progressForRun:request.progressForRun,items:[],nextCursor:null};
+    const cursor=request.after&&JSON.parse(request.after);
+    const items=rows.filter((row,index)=>!cursor||row.createdAt>cursor.createdAt||
+      row.createdAt===cursor.createdAt&&index+1>cursor.rowid).slice(0,request.limit);
+    const last=items.at(-1);
+    return {items,nextCursor:last&&last!==rows.at(-1)?JSON.stringify({id:last.id,createdAt:last.createdAt,rowid:rows.indexOf(last)+1}):null};
+  };
+  data.finish('run-1','');
+  await eventually(()=>reads.length);
+  assert.equal(reads[0].progressForRun,undefined);
+  assert.deepEqual(JSON.parse(reads[0].after),{id:'',createdAt:run.acceptedAt,rowid:0});
+  const sent=await eventually(()=>data.node('send')[0]);
+  assert.equal(sent.text,'确认本轮');
+  assert.equal(sent.groupId,a);
+  assert.equal(sent.replyToMessageId,original.event.messageId);
+  assert.equal(reads.length,1);
+  assert.equal(data.host('tasks.send').length,1);
+  const restarted=await fixture(data.kv,{}, {...mockRuntime,selfId:'1301'},data.persisted);
+  restarted.inbound({...original.event,key:undefined});
+  await restarted.notify('inbox');await restarted.tick();
+  assert.equal(restarted.host('tasks.send').length,0);
+  assert.equal(restarted.node('send').length,0);
+});
+
 test('completed missing output releases the room, then recovers only its exact original after pagination',async()=>{
   const {data,a,enter}=await nativeMemoryFixture({life:lifeOnly({enabled:false}),globalPersona:'只用于公开回复的合成语气'});
+  data.taskCaps={runProgress:true};await data.value('native.refresh');
   const original=await enter('初次提问');
   const first=data.runs.get('run-1');
   Object.assign(first,{acceptedAt:data.now-100,completedAt:data.now});
   const priorRead=data.cindy.tasks.readMessages;
-  let visible=false;
+  let visible=false,late;
+  const cursor=JSON.stringify({id:'other',createdAt:first.acceptedAt,rowid:1});
   data.cindy.tasks.readMessages=async request=>{
-    if(visible&&!request.progressForRun&&request.after==='page-two'){
+    if(visible&&!request.progressForRun&&request.after===cursor){
       return {taskId:original.turn.taskId,items:[{id:'out-run-1',runId:'run-1',createdAt:first.completedAt,
         role:'assistant',text:'{"bubbles":["取回原答复"]}'}]};
     }
+    if(!request.progressForRun&&!visible&&!late){
+      assert.equal(JSON.parse(request.after).createdAt,first.acceptedAt);
+      return new Promise(resolve=>{late=resolve;});
+    }
     if(request.progressForRun==='run-1'||!request.progressForRun){
       assert.equal(request.lane.routeKey,'qq:group:'+a);
-      return {items:[{id:'different',role:'assistant',text:'邻轮不能发送'}],...(visible&&!request.progressForRun?{nextCursor:'page-two'}:{})};
+      return {items:[{id:'different',role:'assistant',text:'邻轮不能发送'}],...(visible&&!request.progressForRun?{nextCursor:cursor}:{})};
     }
     return priorRead(request);
   };
   data.finish('run-1','');
+  await eventually(()=>late);
+  data.advance(2500);
+  await eventually(()=>data.node('diagnostics/record').some(row=>row.stage==='fetch'&&row.status==='timeout'));
   await eventually(()=>data.node('diagnostics/record').some(row=>row.stage==='fetch'&&row.status==='empty'));
   await eventually(()=>data.timers.some(row=>row.time===data.now+600));
-  data.advance(3300);
+  data.advance(800);
   await eventually(()=>data.node('diagnostics/record').some(row=>row.stage==='recovery'&&row.status==='pending'));
   const second=await enter('随后一轮',a,{senderId:'1402'});
   data.finish('run-2','{"bubbles":["随后一轮正常回复"]}');
@@ -3230,6 +3279,9 @@ test('completed missing output releases the room, then recovers only its exact o
   assert.equal(sent.replyToMessageId,original.event.messageId);
   assert.equal(sent.groupId,a);
   assert.equal(sent.text,'取回原答复');
+  late({items:[{id:'out-run-1',role:'assistant',createdAt:first.completedAt,content:'{"bubbles":["超时页不得外发"]}'}]});
+  await data.tick();
+  assert.equal(data.node('send').length,2);
   assert.equal(data.host('tasks.send').length,2);
   const restarted=await fixture(data.kv,{}, {...mockRuntime,selfId:'1301'},data.persisted);
   restarted.inbound({...original.event,key:undefined});
@@ -4164,12 +4216,18 @@ test('group history tool requires the current paired canonical owner and recheck
   const d=await enter('初始化配对',null,{senderId:owner});
   await quiet(d.number);
   data.groupHistory=({scope,query})=>({status:'ok',items:[{scope:scope.roomKey,query:query.op}]});
-  const permitted=await data.tool('qq_group_history',{op:'search',group:a,period:'today'},'local-session','companion');
-  assert.equal(permitted.ok,true,permitted.message);
-  assert.equal(permitted.result.items[0].scope,'group:'+a);
-  for(const [session,kind] of [['manual-owner','chat'],['local-session','im'],['other','companion'],['local-session','plugin_task']]){
+  for(const kind of ['companion','orca_lead']){
+    const permitted=await data.tool('qq_group_history',{op:'search',group:a,period:'today'},'local-session',kind);
+    assert.equal(permitted.ok,true,permitted.message);
+    assert.equal(permitted.result.items[0].scope,'group:'+a);
+  }
+  for(const [session,kind] of [['manual-owner','chat'],['local-session','im'],['other','companion'],['other','orca_lead'],['local-session','orca_worker'],['local-session','plugin_task']]){
     assert.equal((await data.tool('qq_group_history',{op:'search',group:a},session,kind)).ok,false);
   }
+  const busy=await enter('主人私聊正在由 QQ 转接',null,{senderId:owner});
+  assert.equal((await data.tool('qq_group_history',{op:'search',group:a},'local-session','orca_lead')).ok,false);
+  await quiet(busy.number);
+  await eventually(async()=> (await data.tool('qq_group_history',{op:'search',group:a},'local-session','orca_lead')).ok);
   data.groupHistory=async()=>{
     data.cindy.tasks.listBindings=async()=>[{id:'replacement',botId:'local-bot',ownerPaired:false}];
     return {status:'ok',items:[{text:'回包前撤权哨兵'}]};

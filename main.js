@@ -962,6 +962,7 @@ async function startBridge(cindy){
     s.longReply=format==='forward';
     timing.deferOutput=!!(e.groupId||e.isOwner)&&!directWork&&!e.poke&&!s.relatedSourceIds&&
       !(!e.groupId&&/^\/工作\s/u.test(e.text));
+    timing.checkOrigin=()=>guard(s,e);
     let raw;
     try{raw=await host.ask(s,e,input,timing,()=>activeReaders.set(s.taskId,{e,s}));}
     catch(err){
@@ -1544,19 +1545,33 @@ async function startBridge(cindy){
     const {group,...query}=args;
     if(typeof group!=='string'||!group.trim()||group.length>100||/[\p{Cc}\p{Cf}]/u.test(group))throw Error('请明确指定一个已授权群');
     const c=config(),pin=host.pin({selfId:account}),owner=await ownerWorkScope(pin,true);
-    if(session&&(owner.sessionId!==session||activeReaders.has(session)||await canonical(pin.botId,session)!==session))throw Error('仅限可信配对主人主会话');
+    const assertReader=async()=>{
+      if(session&&(owner.sessionId!==session||activeReaders.has(session)||await canonical(pin.botId,session)!==session||activeReaders.has(session)))
+        throw Error('仅限可信配对主人主会话');
+    };
+    await assertReader();
     const state=await rpc('state');
     const choices=Object.entries(c.groupPolicies).filter(([,policy])=>['mention','smart','observe'].includes(policy.mode));
     const name=value=>String(value||'').normalize('NFKC').trim().toLowerCase();
     const matches=choices.filter(([id,p])=>id===group||[p.label,state.groups?.find(row=>row.groupId===id)?.name]
       .some(label=>label&&name(label)===name(group)));
-    if(matches.length!==1)return {status:matches.length?'ambiguous_group':'group_missing',items:[],
-      candidates:matches.slice(0,10).map(([id,policy])=>({group:id,label:policy.label||state.groups?.find(row=>row.groupId===id)?.name||id}))};
+    const assertPairing=async()=>{
+      if(verificationKey(await ownerWorkScope(pin,true))!==verificationKey(owner)||config()!==c)throw Error('主人配对已变化');
+      await assertReader();
+      if(account!==pin.selfId||host.snapshot().epoch!==pin.epoch||config()!==c)throw Error('主人配对已变化');
+    };
+    if(matches.length!==1){
+      await assertPairing();
+      return {status:matches.length?'ambiguous_group':'group_missing',items:[],
+        candidates:matches.slice(0,10).map(([id,policy])=>({group:id,label:policy.label||state.groups?.find(row=>row.groupId===id)?.name||id}))};
+    }
     const groupId=matches[0][0],groupPin=host.pin({selfId:pin.selfId,groupId}),scope=lifeScope('group:'+groupId);
     const validate=async()=>{
-      if(groupPin.botId!==pin.botId||config()!==c||memoryResetPending(groupId))throw Error('群历史权限已变化');
+      if(groupPin.botId!==pin.botId||scope.botId!==groupPin.botId||scope.bindingId!==groupPin.bindingId||
+        scope.selfId!==pin.selfId||config()!==c||memoryResetPending(groupId))throw Error('群历史权限已变化');
       await host.guard(groupPin);
-      if(verificationKey(await ownerWorkScope(pin,true))!==verificationKey(owner)||config()!==c)throw Error('主人配对已变化');
+      await assertPairing();
+      if(memoryResetPending(groupId))throw Error('群历史权限已变化');
     };
     await validate();
     const page=await rpc('group_history/read',{scope,query});
@@ -1589,7 +1604,8 @@ async function startBridge(cindy){
       if(!session || msg.sessionId && msg.sessionId!==session) throw Error('缺少主对话凭据');
       let result;
       if(msg.tool==='qq_group_history'){
-        if(!msg.callId||identity.task_kind!=='companion'||activeReaders.has(session))throw Error('仅限可信配对主人主会话');
+        if(!msg.callId||!['companion','orca_lead'].includes(identity.task_kind)||identity.archived===true||activeReaders.has(session))
+          throw Error('仅限可信配对主人主会话');
         const {session_context,...args}=msg.args;
         result=await readGroupHistory(args,session);
       }else if(msg.tool==='qq_bridge_read'&&activeReaders.get(session)?.e.groupId){
