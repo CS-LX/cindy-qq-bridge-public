@@ -51,19 +51,20 @@ test('diary requires a reason and compare-and-swap, stale revision cannot overwr
 test('no budget no search, quoted sources are exact, conflicts and revoked sources stay out of context',async t=>{
   const {options,policy,store,body,clock}=fixture(t);let searches=0,conflict=false;
   const settings={interests:['游戏设计'],explore:policy};
-  const api=createExplore({...options,config:()=>({life:settings}),search:async({query})=>{
+  const api=createExplore({...options,config:()=>({life:settings}),pickTopic:async()=>0,search:async({query})=>{
     searches++;assert.doesNotMatch(query,/私聊|账号/);return {actualCostMicros:5,urls:['https://example.org/a','https://example.com/b','file:///x']};
   },assess:async()=>({claim:conflict?'不一致的说法':'游戏设计有多种方法',conflict,supported:true,quotes:[body,body]})});
   const run=()=>api.explore(day(clock.time),['私聊账号谈到游戏设计'],()=>{});
   policy.dailyQueries=0;await run();assert.equal(searches,0);policy.dailyQueries=1;
-  const row=await run();assert.equal((await api.cards('游戏设计')).length,1);
+  const row=await run();assert.equal((await api.cards()).length,1);
   await assert.rejects(run());assert.equal(searches,1);
-  store.revokeKnowledge({scope,id:row.resultRef,expectedRevision:1,requestId:'revoke'});assert.deepEqual(await api.cards('游戏设计'),[]);
-  conflict=true;clock.time+=DAY;await run();assert.deepEqual(await api.cards('游戏设计'),[]);
+  store.revokeKnowledge({scope,id:row.resultRef,expectedRevision:1,requestId:'revoke'});assert.deepEqual(await api.cards(),[]);
+  conflict=true;clock.time+=DAY;await run();assert.deepEqual(await api.cards(),[]);
 });
 test('unknown charges prevent subsequent searches even if the topic changes',async t=>{
   const {options,policy}=fixture(t);policy.dailyQueries=4;let topic='游戏设计',attempts=0;
-  const api=createExplore({...options,config:()=>({life:{interests:[topic],explore:policy}}),search:async()=>{attempts++;throw Error('timeout');}});
+  const settings={explore:policy,get interests(){return [topic];}};
+  const api=createExplore({...options,config:()=>({life:settings}),pickTopic:async()=>0,search:async()=>{attempts++;throw Error('timeout');}});
   await assert.rejects(api.explore(day(base),[],()=>{}));topic='独立游戏开发';await assert.rejects(api.explore(day(base),[],()=>{}));assert.equal(attempts,1);
 });
 test('style evaluation needs evidence, repeat corrections invalidate a gain, release gate binds tests and review to a hash',async t=>{

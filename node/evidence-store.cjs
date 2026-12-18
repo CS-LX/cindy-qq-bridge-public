@@ -7,6 +7,7 @@ const questions = 'life/curiosity.json', index = 'knowledge/index.json', jobs = 
 const kinds = ['heartbeat', 'forage', 'diary', 'consolidate', 'reflection', 'proactive_dm'];
 const hash = value => createHash('sha256').update(value).digest('hex');
 const line = (s,n) => typeof s === 'string' ? s.replace(/\s+/gu,' ').trim().slice(0,n) : '';
+const compact = r => ({id:String(r.id),sender:line(r.senderName,32),text:line(r.text,140),direction:r.direction});
 function required(s,n) {
   if (!line(s,n) || s.length > n) throw invalid('文本为空或超长');
   return line(s,n);
@@ -85,9 +86,8 @@ class EvidenceStore {
     this.save(index,[item,...cards]);
     return {item,created:true};
   }
-  observe(row,history) {
+  observe(row) {
     if (row.simulated || !row.text || !Number.isFinite(row.timestamp)) return;
-    const compact = r => ({id:String(r.id),sender:line(r.senderName,32),text:line(r.text,140),direction:r.direction});
     const file = 'life/evidence/'+dayOf(row.timestamp)+'.json';
     const items = this.list(file), cut = {...compact(row),roomKey:row.roomKey,at:row.timestamp};
     if (items.some(x => x.roomKey === cut.roomKey && x.id === cut.id)) return;
@@ -99,11 +99,14 @@ class EvidenceStore {
         f.after.push(compact(row)); f.status = 'review'; changed = true;
       }
     }
-    if (row.direction === 'in' && /没解决|还是不行|又错了|答非所问|发错群|别再|没有生效/u.test(cut.text)) {
-      entries.push({...cut,status:'waiting',before:history.filter(r => !r.simulated && r.roomKey === row.roomKey && r.id !== row.id).slice(-2).map(compact),after:[]});
-      changed = true;
-    }
     if (changed) this.saveFrictions(entries.slice(-16));
+  }
+  recordFriction(row,history) {
+    const entries=this.frictions(),cut={...compact(row),roomKey:row.roomKey,at:row.timestamp};
+    if(row.direction!=='in'||row.simulated||!row.text||!Number.isFinite(row.timestamp)||entries.some(item=>item.roomKey===cut.roomKey&&item.id===cut.id))return {recorded:false};
+    entries.push({...cut,status:'waiting',before:history.filter(r=>!r.simulated&&r.roomKey===row.roomKey&&r.timestamp<=row.timestamp&&r.id!==row.id).slice(-2).map(compact),after:[]});
+    this.saveFrictions(entries.slice(-16));
+    return {recorded:true};
   }
   frictions() { return this.life.read(buffer).content.split('\n').filter(Boolean).map(s => JSON.parse(s)); }
   saveFrictions(items) { this.life.write(buffer,items.map(x => JSON.stringify(x)).join('\n')); }

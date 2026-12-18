@@ -13,11 +13,6 @@ const exact=(a,b)=>normalize(a)===normalize(b);
 const text=value=>redactGroupInput(String(value??'')).replace(/\p{Cc}/gu,character=>character==='\n'?'\n':' ')
   .replace(/(?:[a-z]:[\\/]|file:\/\/|\/(?:home|Users|mnt|tmp)\/)[^\s，。]+/giu,'[本机路径已省略]').slice(0,1800);
 const name=value=>String(value??'').replace(/[\p{Cc}\p{Cf}]/gu,' ').trim().slice(0,80);
-const labels=[
-  ['fault','故障',/报错|崩溃|异常|打不开|失败|没收到/u],['request','需求',/能否|希望|需要|能不能|想要|请支持/u],
-  ['suggestion','建议',/建议|可以试试|不如|最好/u],['disagreement','分歧',/不同意|反对|不认同|有分歧|我不建议/u],
-  ['conclusion','发言者称已处理',/已解决|已修复|达成一致|结论是/u]
-];
 function period(args,now){
   const today=Math.floor((now+offset)/DAY)*DAY-offset;
   if(args.fromDay!==undefined||args.toDay!==undefined){
@@ -134,7 +129,7 @@ function createHistory(root,{sessions,config,self,events,tickets=()=>[],now=Date
       t.botId===scope.botId&&'group:'+t.groupId===scope.roomKey).map(t=>[t.sourceMessageId,t])):new Map();
     if(args.op==='feedback')for(const row of matches){
       if(row.direction!=='in'||row.replyToId&&row.text==='')continue;
-      const category=labels.find(([, ,pattern])=>pattern.test(row.text))??['discussion','讨论'];
+      const category=['discussion','讨论'];
       const subject=normalize(row.text).replace(/[\p{P}\p{Z}]/gu,'');
       if(!subject)continue;
       const key=category[0]+':'+subject,entry=groups.get(key)??{category:category[0],label:category[1],

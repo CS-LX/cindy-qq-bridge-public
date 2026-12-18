@@ -631,17 +631,17 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
       const receipt=conversation?.deliveries?.[key];
       const replyIds=receipt?.state==='accepted'?(receipt.messageIds??[]).filter(id=>roomRows.some(reply=>
         reply.direction==='out'&&!reply.simulated&&reply.senderId===scope.selfId&&reply.id===id&&reply.replyToId===row.id)):[];
-      return {...row,replyIds,omitMemory:material?.omitMemory===true,omitExperience:material?.omitExperience===true};
+      return {...row,replyIds,omitMemory:material?.omitMemory===true,omitExperience:material?.omitExperience===true,semantic:material?material.semantic:{}};
     }).sort((a,b)=>a.timestamp-b.timestamp);
     function matches(row,ref){
       return ref&&(Number.isFinite(ref.sourceAt)?row.timestamp===ref.sourceAt:Math.abs(row.timestamp-ref.at)<=600000);
     }
   }
   const organizer=createLifeOrganizer(dataRoot,{readEvidence:organizedEvidence});
-  function findInbound(scope,source,senderId) {
+  function findInbound(scope,source,senderId,allowReply=false) {
     const row = sessions.rooms.get(scope.roomKey)?.messages.find(item => item.direction === 'in' &&
       item.id === source.evidenceRef && item.selfId === scope.selfId && item.senderId === senderId && item.timestamp === source.at);
-    return row && !row.simulated && !incompleteHistory(row) && !row.quote && !row.text?.includes('[合并转发') ? row : null;
+    return row && !row.simulated && !incompleteHistory(row) && (!row.quote||allowReply) && !row.text?.includes('[合并转发') ? row : null;
   }
   const companionStore = new CompanionStore(dataRoot, {
     minGap: () => config.life.proactiveMinGapMinutes,
@@ -2174,8 +2174,12 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
     'life/list_member_groups': () => ({groupIds: lifeStore().memberGroups()}),
     'life/claim_member': claimGroupMember,
     'work/check_source':input=>{
-      const scope=organizedScope(input),row=findInbound(scope,input.source,input.senderId);
-      return {exact:!!row&&scope.roomKey.startsWith('group:')&&row.at===true&&!row.hasAttachment&&row.text===input.text&&!row.replyToId&&!row.images?.length&&!row.links?.length&&
+      const scope=organizedScope(input),row=findInbound(scope,input.source,input.senderId,input.semantic===true);
+      const replyId=input.replyToId;
+      const ownReply=replyId&&row?.quote?.senderId===scope.selfId&&
+        sessions.rooms.get(scope.roomKey)?.messages.some(item=>item.id===replyId&&item.direction==='out'&&item.senderId===scope.selfId&&!item.simulated);
+      return {exact:!!row&&scope.roomKey.startsWith('group:')&&(input.semantic===true?(replyId?ownReply&&!row.quote.textTruncated:!row.quote):row.at===true)&&
+        !row.hasAttachment&&row.text===input.text&&row.replyToId===replyId&&!row.images?.length&&!row.links?.length&&
         !row.files?.length&&!row.videos?.length&&!row.audioRefs?.length&&!row.poke};
     },
     'runtime/check':async()=>{
@@ -2189,6 +2193,11 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
       return {connected,loggedIn:connected&&!!status&&status.online!==false&&qqId(identity?.user_id)===selfId,checkedAt:Date.now()};
     },
     'life/finish_member': finishGroupMember,
+    'life/record_correction':input=>{
+      const scope=organizedScope(input),row=findInbound(scope,input.source,input.senderId);
+      if(!config.life.enabled||!row)throw fault('PERMISSION_DENIED');
+      return evidence().recordFriction(row,sessions.rooms.get(scope.roomKey)?.messages??[]);
+    },
     'life/organize': input => {
       const scope=organizedScope(input);
       if(!config.life.enabled||!config.life.reflectionEnabled)throw fault('PERMISSION_DENIED');

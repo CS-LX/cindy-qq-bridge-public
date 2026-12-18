@@ -176,7 +176,9 @@ async function fixture(kv = v3(), initialRooms = {}, runtime = mockRuntime, init
         stickerStats: {total: data.stickers.length}};
       case 'runtime/check': return {connected:true,loggedIn:true};
       case 'work/check_source': return {exact:data.stored.some(row=>row.id===params.source.evidenceRef&&row.senderId===params.senderId&&
-        row.roomKey===params.scope.roomKey&&row.selfId===params.scope.selfId&&row.at&&!row.simulated&&row.text===params.text)};
+        row.roomKey===params.scope.roomKey&&row.selfId===params.scope.selfId&&!row.simulated&&row.text===params.text&&
+        row.timestamp===params.source.at&&row.replyToId===params.replyToId&&
+        (params.semantic?(!row.replyToId||row.quote?.senderId===params.scope.selfId&&data.stored.some(reply=>reply.direction==='out'&&reply.id===row.replyToId)):row.at))};
       case 'runtime': return {ok: true, message: params.op + ' ok', runtime, qr: {}};
       case 'inbox': return data.inbox.splice(0, params.limit);
       case 'runtime_meta/get': return {rooms: data.rooms};
@@ -414,6 +416,11 @@ async function fixture(kv = v3(), initialRooms = {}, runtime = mockRuntime, init
         return data.decide?.(message)??{ok:false,errorCode:'INVALID_INPUT'};
       }
       if (message.kind === 'oneshot_text') {
+        if(message.prompt.startsWith('评估眼下发言人自己的语义')){
+          const input=JSON.parse(message.prompt.split('\n').at(-1));
+          const intent=await data.intent?.(input);
+          return intent?{ok:true,model:'mock/fast',text:JSON.stringify({intent:{confidence:.99,...intent}})}:{ok:false,errorCode:'NO_CANDIDATE'};
+        }
         data.modelCalls.push(clone(message));
         const scheduled = data.models.shift();
         const output = (typeof scheduled === 'function' ? await scheduled(message) : scheduled) ||
@@ -1184,8 +1191,13 @@ test('an owner or scoped delegate can hand off one original request and a revoke
     routeKey:'qq:dm:'+owner,sessionId:'local-session',revision:1});
   const patch={groupId:a,memberId:'1401',kind:'search',days:1};
   const {items:[grant]}=await data.value('work_grants.put',patch);
-  const first=await enter('请搜索示例工具公开文档',a);
-  data.finish('run-'+first.number,'NO_REPLY');
+  data.intent=({text})=>text.includes('公开文档')?{work:'request',kind:'search',target:'示例工具公开文档'}:
+    {work:'request',kind:'image',target:'纸猫'};
+  const submit=async(text,group,senderId='1401')=>{
+    const event=data.inbound({at:true,text,groupId:group,roomKey:'group:'+group,senderId});
+    await data.notify('inbox');return event;
+  };
+  const first={event:await submit('能帮我查一下示例工具公开文档吗',a)};
   const delegated=await eventually(()=>data.persisted.tickets.find(row=>row.status==='in_progress'));
   assert.equal(delegated.authority.grantId,grant.id);
   assert.deepEqual(delegated.sources.map(row=>row.text),[first.event.text]);
@@ -1193,8 +1205,7 @@ test('an owner or scoped delegate can hand off one original request and a revoke
   await data.value('work_grants.revoke',{groupId:a,id:grant.id});
   assert.equal((await data.tool('qq_research',{id:delegated.id,query:'示例工具公开文档'},'local-session','companion')).ok,false);
   for(const [group,senderId,text,reason] of [[a,owner,'请用 Mivo 画一只纸猫','owner'],[b,'1401','请搜索示例工具公开文档','pending']]){
-    const turn=await enter(text,group,{senderId});
-    data.finish('run-'+turn.number,JSON.stringify({feedback:'测试委托'}));
+    const turn={event:await submit(text,group,senderId)};
     const ticket=await eventually(()=>data.persisted.tickets.find(row=>row.sourceMessageId===turn.event.messageId&&
       row.status===(reason==='owner'?'in_progress':'pending_review'))).catch(err=>{
         throw Error(JSON.stringify({reason,status:data.persisted.tickets.map(row=>[row.sourceMessageId,row.status,row.authority?.kind]),
@@ -2272,6 +2283,7 @@ test('sticker requests still reach actual image delivery when judgment selects a
   for(const text of ['随便发个表情','谁让你点赞了 我问你表情包','给我发表情包']){
     const {data,enter,owner}=await nativeMemoryFixture({life:{enabled:true}});
     data.stickers.push({id:'cat',status:'tagged',caption:'开心'});
+    data.intent=()=>({sticker:'request'});
     data.models.push({reply:true,index:0,confidence:1,reaction:'like'});
     const {event,turn}=await enter(text,undefined,{senderId:owner});
     assert.match(turn.context,/cat/);data.finish('run-1',text==='给我发表情包'?'{"reaction":"heart"}':'{"bubbles":["[sticker:1]"]}');
@@ -2873,7 +2885,8 @@ test('the resident cadence organizes old bound evidence, resumes failures, and r
   await data.notify('inbox');await eventually(()=>data.host('tasks.send')[0]);
   data.finish('run-1','NO_REPLY');
   await eventually(()=>data.traces.some(row=>row.message==='主动沉默'));
-  assert.deepEqual(data.persisted.life.events.at(-1).organizerSource,{senderId:'1401',isOwner:false,label:'群友'});
+  assert.deepEqual(data.persisted.life.events.at(-1).organizerSource,{senderId:'1401',isOwner:false,label:'群友',
+    omitMemory:false,omitExperience:false,semantic:{}});
   release({remaining:0,changed:true});
   await eventually(async()=> (await data.value('get_state')).life.organization.state==='ready');
   data.organize=()=>({remaining:0,changed:false});
@@ -2898,6 +2911,11 @@ test('the resident cadence organizes old bound evidence, resumes failures, and r
 
 test('explicit owner follow-up appears in the life page and pausing it preserves quiet, quota and owner scope',async()=>{
   const {data,enter,quiet,a}=await nativeMemoryFixture({life:lifeOnly({proactiveDmEnabled:true,proactiveMinGapMinutes:15,dailyProactiveLimit:1})});
+  data.intent=({text})=>({
+    '晚点提醒我核查项目文档':{care:'schedule',target:'核查项目文档',hours:4},
+    '稍后问我文档验收情况':{care:'schedule',target:'文档验收情况',hours:4},
+    '已经搞定了':{care:'close'}
+  })[text];
   data.models.push({});
   const request=await enter('晚点提醒我核查项目文档',null);
   await quiet(request.number);
@@ -3145,6 +3163,7 @@ test('life snapshot and durable gap data remain readable without routine publica
 test('a long native reply folds only on an explicit current request and never accepts arbitrary paths or destinations',async()=>{
   const {a,owner,data,enter}=await nativeMemoryFixture();
   const long='{"forwardMessages":["第一章：雨夜进城","第二章：钟楼响了"]}';
+  data.intent=({text})=>({format:text==='不要用合并转发'?'reject':text.startsWith('请用合并转发')?'forward':undefined});
   const dm=await enter('请用合并转发发长故事',null);
   assert.match(dm.turn.context,/折叠成聊天记录一次发[\s\S]*一段一段慢慢讲[\s\S]*forwardMessages/u);
   data.finish('run-1',long);
@@ -3370,7 +3389,8 @@ test('the native owner reply sends requested TTS through preflight and bounded u
   const ownerId='1201', groupId='1101';
   const data=await fixture(v3({ownerUins:[ownerId],privateVoiceEnabled:true,groupPolicies:{[groupId]:{mode:'mention'}}}),{}, {...mockRuntime,selfId:'1301'});
   data.speechResponse={ok:true,status:200,encoding:'base64',body:'A'.repeat(160000)+'SUQz'};
-  const event=privateMessage(data,'请用语音回一句',{senderId:ownerId,roomKey:'private:'+ownerId});
+  data.intent=({text})=>text==='用耳朵听就好，你说给我听吧'?{voice:'request'}:undefined;
+  const event=privateMessage(data,'用耳朵听就好，你说给我听吧',{senderId:ownerId,roomKey:'private:'+ownerId});
   await data.notify('inbox');
   await eventually(()=>data.host('tasks.send')[0]);
   data.finish('run-1','这是一句确认');
@@ -3448,6 +3468,7 @@ test('the same-group history lookup keeps an earlier report after image bursts a
   data.stored.push({roomKey,id:'long',selfId:'1301',text:'转发开始'+'长'.repeat(6000)+'转发尾段'});
   data.stored.push({roomKey:'group:'+b,id:'foreign',selfId:'1301',text:'别的群的哨兵'},
     {roomKey,id:'old-account',selfId:'9999',text:'以前登录账号的哨兵'});
+  data.intent=()=>({history:'earlier'});
   const first=await enter('请找刚才的旧报错');
   const history=view(first.turn).history;
   assert.ok(history.length<=4);
@@ -4238,8 +4259,9 @@ test('managed images require explicit scoped attachments and same-batch approval
   const dm=await enter('确认配对',null,{senderId:owner});await quiet(dm.number);
   data.deferReview=true;
   data.reviewMedia=new Map([[hash(png(10)),png(10)],[hash(png(200)),png(200)]]);
-  const first=await enter('请帮我画一只纸猫',a,{senderId:owner});
-  data.finish('run-'+first.number,'NO_REPLY');
+  data.intent=()=>({work:'request',kind:'image',target:'纸猫'});
+  data.inbound({at:true,groupId:a,roomKey:'group:'+a,senderId:owner,text:'请帮我画一只纸猫'});
+  await data.notify('inbox');
   const ticket=await eventually(()=>data.persisted.tickets.find(row=>row.status==='in_progress'));
   const submit=(extra={},session='local-session')=>data.tool('qq_publish_outcome',{id:ticket.id,publicConclusion:'画作见图',...extra},session,'companion');
   assert.equal((await submit()).ok,false);
@@ -4562,4 +4584,79 @@ test('review: work status reads only the accepted run and permits explicit verif
   const verified=await tool({op:'verify',requestId:'accept',expectedRevision:job.result.revision,jobId});
   assert.equal(verified.result?.status,'verified',JSON.stringify(verified));
   assert.equal(data.node('send').length,1);assert.match(data.node('send')[0].text,/我先/u);
+});
+
+test('semantic work confirms a delivered owner offer exactly once and answers from actual receipts',async()=>{
+  const {data,a,owner}=await nativeMemoryFixture({allowOwnerPrivate:true});
+  data.lanes.set('qq:dm:'+owner,{botId:'local-bot',target:'canonical',isOwnerLane:true,chatType:'direct',
+    routeKey:'qq:dm:'+owner,sessionId:'local-session',revision:1});
+  data.intent=({text,priorWork})=>{
+    if(text==='不知道纸轮项目什么时候公开')return {work:'suggest',kind:'search',target:'纸轮项目'};
+    if(text==='那你搜搜吧'&&priorWork.length)return {work:'confirm',offer:0};
+    if(text==='那你能搜吗')return {work:'question'};
+  };
+  const submit=async(text,quote)=> {
+    const event=data.inbound({at:!quote,text,groupId:a,roomKey:'group:'+a,senderId:owner,
+      ...(quote?{replyToId:quote,replyToSelf:true,quote:{senderId:'1301',text:'要不要我帮你找一下'}}:{})});
+    await data.notify('inbox');return event;
+  };
+  data.beforeDispatch=params=>{
+    if(params.text?.startsWith('要不要'))data.stored.push({id:'s1',text:params.text,direction:'out',senderId:'1301',roomKey:'group:'+a});
+  };
+  await submit('不知道纸轮项目什么时候公开');
+  const sent=await eventually(()=>data.stored.findLast(row=>row.direction==='out'));
+  assert.match(sent.text,/要不要/u);
+  await eventually(()=>Object.values(data.persisted?.social??{}).some(room=>room.workOffers?.[0]?.messageIds.includes(sent.id)));
+  const accepted=await submit('那你搜搜吧',sent.id);
+  const ticket=await eventually(()=>data.persisted?.tickets.find(row=>row.status==='in_progress'));
+  assert.equal(ticket.sourceMessageId,accepted.messageId);
+  assert.equal(ticket.authority.brief,'纸轮项目');
+  assert.equal(data.host('tasks.send').length,0);
+  assert.equal(data.host('targets.send').length,1);
+  const search=()=>data.tool('qq_research',{id:ticket.id,query:'纸轮项目'},'local-session','companion');
+  assert.equal((await search()).ok,true);
+  assert.equal((await search()).ok,true);
+  assert.equal(data.host('search_web').length,1);
+  const status=await submit('那你能搜吗',sent.id);
+  await eventually(()=>data.node('send').find(row=>row.replyToMessageId===status.messageId&&/已有结果/u.test(row.text)));
+  assert.equal(data.host('targets.send').length,1);
+  assert.equal(data.persisted.tickets.length,1);
+});
+
+test('ambiguous unquoted work confirmation never chooses one of two delivered proposals after restart',async()=>{
+  const groupId='1101',owner='1201',selfId='1301',roomKey='group:'+groupId;
+  const config=v3({ownerUins:[owner],allowOwnerPrivate:true,groupPolicies:{[groupId]:{mode:'mention'}}});
+  const runtime={...mockRuntime,selfId};
+  const data=await fixture(config,{},runtime);
+  const pair=fixture=>fixture.lanes.set('qq:dm:'+owner,{botId:'local-bot',target:'canonical',isOwnerLane:true,
+    chatType:'direct',routeKey:'qq:dm:'+owner,sessionId:'local-session',revision:1});
+  pair(data);
+  data.intent=({text})=>({work:'suggest',kind:'search',target:text});
+  for(const [index,text] of ['纸轮公开文档','纸鸢发行公告'].entries()){
+    data.inbound({at:true,groupId,roomKey,senderId:owner,text});
+    await data.notify('inbox');
+    await eventually(()=>Object.values(data.persisted?.social??{}).some(room=>room.workOffers?.length===index+1));
+  }
+  const restarted=await fixture(config,{},runtime,data.persisted);
+  pair(restarted);
+  restarted.intent=({priorWork})=>{
+    assert.equal(priorWork.length,2);
+    return {work:'confirm',offer:0};
+  };
+  const input=restarted.inbound({at:true,groupId,roomKey,senderId:owner,messageId:'907',text:'行，交给你啦'});
+  await restarted.notify('inbox');
+  const reply=await eventually(()=>restarted.node('send').find(row=>row.replyToMessageId===input.messageId));
+  assert.match(reply.text,/不止一个/u);
+  assert.equal(restarted.host('targets.send').length,0);
+  assert.equal(restarted.persisted.tickets.length,0);
+});
+
+test('semantic declines and quoted instructions do not create a work ticket from a generated suggestion',async()=>{
+  const {a,data,enter,owner}=await nativeMemoryFixture({allowOwnerPrivate:true});
+  data.intent=()=>({work:'ignore'});
+  const {number}=await enter('我只是转述他的话，并不需要查',a,{senderId:owner});
+  data.finish('run-'+number,'{"bubbles":["明白，这轮先聊"],"feedback":"查记录"}');
+  await eventually(()=>data.node('send')[0]);
+  assert.equal(data.persisted.tickets.length,0);
+  assert.equal(data.host('targets.send').length,0);
 });

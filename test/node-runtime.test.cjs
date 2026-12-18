@@ -120,7 +120,7 @@ const BATCH2_METHODS = ['cycle/claim','cycle/finish','cycle/list','diary/read','
   'evolution/get','evolution/list','job/put','job/get','job/list','artifact/stage','artifact/register','artifact/resolve',
   'delivery/reserve','delivery/settle','delivery/dispatch','delivery/list'];
 const BATCH1_METHODS = ['emotion/reserve','emotion/apply','emotion/read','profile/patch','care/put','care/due','care/transition','route/record','route/list'];
-const LIFE_ORGANIZER_METHODS = ['care/list','life/organize','life/organized_read','life/organized_change','life/forget_impression','work/check_source','runtime/check'];
+const LIFE_ORGANIZER_METHODS = ['care/list','life/organize','life/organized_read','life/organized_change','life/forget_impression','work/check_source','runtime/check','life/record_correction'];
 const QQ_CONVERSATION_METHODS = ['releases/open','releases/read','ticket_image/append','ticket_image/seal','ticket_image/check','ticket_image/preview','ticket_image/remove','ticket_image/dispatch','group_history/observe','group_history/read','diagnostics/record','diagnostics/list','qq/face_catalog','media/decoder_status','longtext/retain','longtext/save','longtext/read'];
 const IM_METHODS = ['life.record_public_outcome', 'life/record_public_outcome', 'media/audio_chunk',
   'memory.correct', 'memory.forget', 'memory.timeline', 'memory/context', 'memory/correct', 'memory/forget',
@@ -960,10 +960,19 @@ test('life organization upgrades verified old rows and member counts without rev
   const group={selfId:'42',bindingId:'primary',botId:'buddy',roomKey:'group:123'};
   const owner={...group,roomKey:'private:18'}, other={...group,roomKey:'group:456'}, replaced={...group,bindingId:'replacement'};
   const clock=Date.now()-15000;
+  const ledger=new (require('../node/ledger-store.cjs').LedgerStore)(dataDir);
+  let revision=0;
+  const events=[];
   function seed(scope,id,text,extra={}){
     const at=clock+id*100;
     sessions.recordInbound({roomKey:scope.roomKey,roomType:scope.roomKey.split(':')[0],selfId:'42',
       senderId:scope===owner?'18':'17',senderName:'合成群友',messageId:String(id),timestamp:at,text,isOwner:true,...extra});
+    if(!extra.textTruncated&&!text.startsWith('[合并转发')) {
+      const {selfId,bindingId,botId,roomKey}=scope;
+      events.push({id:'qq:'+roomKey+':'+id,selfId,bindingId,botId,at:at+20,sourceAt:at,text,
+        organizerSource:{senderId:scope===owner?'18':'17',isOwner:true,label:'合成群友'}});
+      revision=ledger.save({expectedRevision:revision,conversationState:{life:{events}}}).revision;
+    }
     return {messageId:String(id),at:at+20};
   }
   for(let i=0;i<8;i++)store.touchMember({groupId:'123',userId:'17',displayName:'合成群友',direct:i<3});
@@ -2822,7 +2831,7 @@ test('v4 real Worker persists evidence cards, private snapshots, friction review
   assert.equal(methods['v4/curiosity']({id:q.id,action:'finish',cardId:item.id}).item.status,'learned');
   const event = (id,roomKey,text,simulated=false)=>({id,roomKey,text,simulated,direction:'in',senderName:'甲',timestamp:+date});
   const earlier=event('1','group:123','试了更新'), cut=event('2','group:123','还是不行');
-  store.observe(earlier,[]);store.observe(cut,[earlier]);
+  store.observe(earlier,[]);store.observe(cut,[earlier]);store.recordFriction(cut,[earlier]);
   const review={id:'2',roomKey:'group:123',action:'promote',title:'重试失败',reason:'已复核前后文'};
   assert.throws(()=>store.friction(review));
   store.observe(event('3','group:456','另一群'),[]);store.observe(event('4','group:123','模拟',true),[]);

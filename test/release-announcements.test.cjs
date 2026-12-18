@@ -11,7 +11,7 @@ test('public version data matches the manifest and preserves the adjacent histor
   assert.equal(catalog.current,manifest.version);
   assert.equal(catalog.entries[0].summary,manifest.releaseNotes);
   assert.equal(catalog.current,require('../ui-src/package.json').version);
-  assert.deepEqual(catalog.entries.map(row=>row.version),Array.from({length:10},(_,i)=>'1.0.'+(15-i)+'-dev'));
+  assert.deepEqual(catalog.entries.map(row=>row.version),Array.from({length:11},(_,i)=>'1.0.'+(16-i)+'-dev'));
   for(let i=0;i<catalog.entries.length-1;i++)assert.equal(catalog.entries[i].previous,catalog.entries[i+1].version);
   assert.match(catalog.entries.find(row=>row.version==='1.0.7-dev').limits[0],/独立源码快照未公开/u);
 });

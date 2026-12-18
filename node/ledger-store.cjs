@@ -117,7 +117,13 @@ function validateLedger(value) {
       scopeOf({selfId:event.selfId,bindingId:event.bindingId,botId:event.botId,roomKey:owner[1]});
       if(event.organizerSource!==undefined){
         const {senderId,isOwner,label}=event.organizerSource;
-        shape(event.organizerSource,['senderId','isOwner','label','omitMemory','omitExperience']);
+        shape(event.organizerSource,['senderId','isOwner','label','omitMemory','omitExperience','semantic']);
+        if(event.organizerSource.semantic!==undefined){
+          const {memory,impression,experience}=event.organizerSource.semantic;
+          shape(event.organizerSource.semantic,['memory','impression','experience']);
+          expect((memory===undefined||memory==='retain')&&(impression===undefined||impression==='retain')&&
+            (experience===undefined||['daily','shared','work'].includes(experience)));
+        }
         for(const key of ['omitMemory','omitExperience'])expect(event.organizerSource[key]===undefined||typeof event.organizerSource[key]==='boolean');
         expect(qqString(senderId)&&typeof isOwner==='boolean'&&millis(event.sourceAt)&&event.text.length<=180&&
           (label===undefined||typeof label==='string'&&label.length<=40)&&

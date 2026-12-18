@@ -58,11 +58,11 @@ function collectImpressions(life,rows,time){
   // own both the impression and the count of confirmed replies.
   const batch=new Map();
   for(const row of rows){
-    if(row.omitMemory)continue;
+    if(row.omitMemory||row.semantic&&row.semantic.impression!=='retain')continue;
     if(!/^[1-9]\d{0,15}$/u.test(row.senderId||'')||!Number.isFinite(row.timestamp))continue;
     const text=evidenceText(row.text);
-    if(!text||/^(?:收到|哈哈+|好+|谢谢|嗯+|可以|晚安|早安)[！!。\s]*$/u.test(text)||
-       /(?:说过|说了|转述|别人说|听说|替.{0,8}说|手机号|邮箱|真名|QQ号)/iu.test(text))continue;
+    if(!text||(!row.semantic&&(/^(?:收到|哈哈+|好+|谢谢|嗯+|可以|晚安|早安)[！!。\s]*$/u.test(text)||
+       /(?:说过|说了|转述|别人说|听说|替.{0,8}说)/iu.test(text)))||/手机号|邮箱|真名|QQ号/iu.test(text))continue;
     const list=batch.get(row.senderId)||[];
     list.push({id:row.id,at:row.timestamp,excerpt:text.slice(0,67).toWellFormed(),
       replies:[...new Set(row.replyIds??[])].slice(0,4),label:row.senderName});
@@ -124,7 +124,12 @@ function createLifeOrganizer(root, {readEvidence, now=Date.now}) {
       life.processed[row.id] = row.timestamp;
       const text = evidenceText(row.text);
       if (!text) continue;
-      const items = [['memories',!row.omitMemory&&(!group||row.trustedOwner)?memoryFrom(text,group):undefined],['experiences',!row.omitExperience?experienceFrom(text,group,!!row.replyIds?.length):undefined]];
+      const memory=row.semantic?row.semantic.memory==='retain'?{key:normalized(text),content:text}:undefined:memoryFrom(text,group);
+      const category=row.semantic?.experience;
+      const experience=row.semantic?['daily','shared','work'].includes(category)&&(category==='work'||row.replyIds?.length)
+        ?{key:normalized(text),category,content:text.slice(0,112).toWellFormed()}:undefined:experienceFrom(text,group,!!row.replyIds?.length);
+      const items=[['memories',!row.omitMemory&&(!group||row.trustedOwner)?memory:undefined],
+        ['experiences',!row.omitExperience?experience:undefined]];
       for (const [kind,value] of items) {
         if (!value) continue;
         const id = requestHash([kind,value.key,...(kind==='experiences'?[Math.floor((row.timestamp+28800000)/DAY)]:[])]);
