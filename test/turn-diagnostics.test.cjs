@@ -21,6 +21,9 @@ test('diagnostics persist only approved fields, isolate scopes and count unique 
   for(let i=0;i<2;i++)write('fetch','missing',{reason:'IM_OUTPUT_UNAVAILABLE',elapsed:735,attempts:i+1});
   write('recovery','recovered',{elapsed:1000});
   write('turn','silent');
+  write('reserve','error',{reason:'INVALID_REQUEST',error:{message:marker,requestBytes:262166,requestLimit:262144,
+    frames:['main.js:31:27','lib/companion-ledger.cjs:50:18','C:/private/main.js:31:27',marker]}});
+  write('submit','error',{reason:marker,error:{message:marker,frames:[marker]}});
   log.record({scope:outside,turn:randomUUID(),stage:'ack',status:'unknown',reason:'DELIVERY_UNKNOWN'});
   log.flush();
   const disk=fs.readFileSync(path.join(dir,'turn-diagnostics.json'),'utf8');
@@ -34,6 +37,10 @@ test('diagnostics persist only approved fields, isolate scopes and count unique 
   assert.ok(!list.items.some(row=>row.reason==='DELIVERY_UNKNOWN'));
   assert.deepEqual(list.items.find(row=>row.stage==='context').persona,{configured:true,length:12,version:8});
   assert.equal(list.items.find(row=>row.stage==='judgment').route.actual.providerId,null);
+  assert.equal(list.items.find(row=>row.stage==='reserve').reason,'INVALID_REQUEST');
+  assert.deepEqual(list.items.find(row=>row.stage==='reserve').error,{
+    message:'宿主拒绝请求参数。',requestBytes:262166,requestLimit:262144,frames:['main.js:31:27','lib/companion-ledger.cjs:50:18']});
+  assert.equal(list.items.find(row=>row.stage==='submit').reason,'UNCLASSIFIED');
   assert.equal(restarted.list({scopes:[scope],purpose:'judge',onlyRoutes:true}).items.length,1);
   assert.equal(restarted.list({scopes:[scope],problem:'session'}).items.length,2);
   now+=8*86400000;restarted.flush();

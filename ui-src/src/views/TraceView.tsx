@@ -14,7 +14,7 @@ const adviceLabels:Record<string,string>={skip:'不主动接话',neutral:'保持
 type Source = 'group' | 'private' | 'runtime';
 type Dashboard = {items:TraceItem[];incidents?:{reason:string;count:number;lastAt:number;turn:string}[];recovered?:number;failed?:number};
 const stageNames:Record<string,string>={received:'接收',queue:'排队',judgment:'判断',context:'构造上下文',generation:'生成',
-  fetch:'读取正文',recovery:'补读',delivery:'回发',ack:'QQ 回执',turn:'本轮结果',runtime:'后台'};
+  ledger:'账本保存',reserve:'预留防重记录',submit:'提交正式回复',fetch:'读取正文',recovery:'补读',delivery:'回发',ack:'QQ 回执',turn:'本轮结果',runtime:'后台'};
 const clues:Record<string,string>={
   IM_OUTPUT_UNAVAILABLE:'运行已完成，原输出仍未可读。可在 Cindy 查看对应会话。',
   IM_OUTPUT_MISSING:'宿主未给出输出编号。检查 Cindy 的运行结果。',
@@ -95,7 +95,7 @@ export function TraceView({snap}: {snap:AppSnapshot}) {
       <div className="mac-card px-3 divide-y divide-[var(--c-hairline)]">
         {rows.map((row,index)=><article key={row.id||row.turn+':'+index} className="py-3 flex flex-col gap-1.5 min-w-0">
           <div className="flex items-center flex-wrap gap-2 text-[12px] text-[var(--c-ink)]">
-            <Pill tone={['ok','accepted','recovered'].includes(row.status||row.decision)?'green':['error','timeout','unknown','denied'].includes(row.status||row.decision)?'red':'neutral'}>{labels[row.status||row.decision]||row.status||row.decision}</Pill>
+            <Pill tone={['ok','accepted','recovered'].includes(row.status||row.decision)?'green':['error','timeout','unknown','denied'].includes(row.status||row.decision)?'red':'neutral'}>{row.reason==='LEDGER_OUTCOME_UNKNOWN'?'写入未知':labels[row.status||row.decision]||row.status||row.decision}</Pill>
             <span className="break-words min-w-0">{row.summary||row.message||stageNames[row.stage]||row.stage}</span>
             {row.groupId&&!groupId&&<span className="text-[var(--c-ink-2)] break-words">{snap.groups.find(group=>group.groupId===row.groupId)?.groupName||row.groupId}</span>}
             <span className="text-[var(--c-ink-2)] ml-auto tabular-nums">{formatClockTime(row.at??row.timestamp)}</span>
@@ -107,7 +107,14 @@ export function TraceView({snap}: {snap:AppSnapshot}) {
               {' · '}{row.decisionEvidence.mode==='native'?'原生决策':row.decisionEvidence.mode==='llm_simulated'?'文本模拟决策':'执行方式未返回'}
               {' · '}{row.decisionEvidence.receipt?.model??'无型号回执'}</p>
           </div>}
-          {row.reason&&<p className="text-[12px] text-[var(--c-ink-2)] break-words">{clues[row.reason]??row.reason}</p>}
+          {row.reason&&<p className="text-[12px] text-[var(--c-ink-2)] break-words">{row.error?
+            <><code>{row.reason}</code> · {row.error.message}</>:clues[row.reason]??row.reason}</p>}
+          {row.error&&<div className="text-[12px] break-words">
+            {row.error.requestBytes!=null&&<p>整笔请求 {row.error.requestBytes.toLocaleString()} 字节
+              {row.error.requestLimit==null?'':` · 单次上限 ${row.error.requestLimit.toLocaleString()} 字节`}</p>}
+            {row.error.frames.length>0&&<details><summary className="cursor-pointer">查看脱敏栈帧</summary>
+              <ul>{row.error.frames.map((frame,index)=><li key={index}><code className="break-all">{frame}</code></li>)}</ul></details>}
+          </div>}
           <div className="text-[12px] flex flex-wrap items-center gap-2">
             {row.elapsed!=null&&<span>{row.elapsed} ms</span>}
             {row.attempts!=null&&row.attempts>0&&<span>第 {row.attempts} 次读取</span>}

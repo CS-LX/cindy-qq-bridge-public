@@ -142,23 +142,28 @@ test('review: reopen an empty evening only with evidence, resume after midnight,
   }
 });
 
-test('review: ledger serializes concurrent saves, handles write failure and trims heavy evidence without dropping unknown deliveries',async t=>{
+test('ledger serializes concurrent saves and preserves evidence and unknown deliveries',async t=>{
   const {createLedger}=require('../lib/companion-ledger.cjs');
-  const {LedgerStore,LEDGER_BYTES}=require('../node/ledger-store.cjs');
+  const {LedgerStore,LEDGER_BYTES,createLedgerTransfers}=require('../node/ledger-store.cjs');
   const stores=['a','b'].map(()=>{
     const root=fs.mkdtempSync(path.join(os.tmpdir(),'ledger-'));
     t.after(()=>fs.rmSync(root,{recursive:true,force:true}));return new LedgerStore(root);
   });
   let i=0,fail=false;
+  const transfers=createLedgerTransfers();
+  t.after(()=>transfers.clear());
   const db=createLedger({changed(){},rpc:async(method,input)=>{
     if(method==='ledger/load')return stores[i].load();
-    if(fail)throw Error('write failure');return stores[i].save(input);
+    if(fail&&method==='ledger/commit')throw Error('write failure');
+    if(transfers.has(method))return transfers.run(method,input??{},stores[i]);
+    return stores[i].save(input);
   }});
   const state=await db.open(null),id=JSON.stringify(['1301','b','private:1401','inbound','1',0]);
-  state.deliveries[id]={state:'unknown',at:1};state.life.events=Array.from({length:400},(_,n)=>({selfId:'1301',bindingId:'b',botId:'bot',at:n,id:'qq:private:1401:'+n,text:'大'.repeat(480)}));
+  state.deliveries[id]={state:'unknown',at:1};state.life.events=Array.from({length:380},(_,n)=>({selfId:'1301',bindingId:'b',botId:'bot',at:n,id:'qq:private:1401:'+n,text:'大'.repeat(360)}));
   await Promise.all([db.save(state),db.save(state)]);const saved=stores[0].load();assert.equal(saved.revision,2);
   assert.ok(Buffer.byteLength(JSON.stringify(saved.conversationState))<LEDGER_BYTES);
-  fail=true;await assert.rejects(db.save(state),/write failure/);assert.equal(stores[0].load().revision,2);
+  assert.equal(saved.conversationState.life.events.length,380);
+  fail=true;await assert.rejects(db.save(state),/LEDGER_OUTCOME_UNKNOWN/);assert.equal(stores[0].load().revision,2);
   fail=false;i=1;const next=await db.open(null,state);await assert.rejects(db.save(state));
   assert.equal(next.deliveries[id].state,'unknown');assert.equal(next.life.events,undefined);
 });

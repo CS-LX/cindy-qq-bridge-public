@@ -373,6 +373,7 @@ export interface TraceItem {
   message?: string;
   summary?: string;
   reason?: string;
+  error?: {message:string;frames:string[];requestBytes:number|null;requestLimit:number|null};
   timing?: {judgment:number|null;generation:number|null;fetch?:number|null;delivery:number|null};
 }
 

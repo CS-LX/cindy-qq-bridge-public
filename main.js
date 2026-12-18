@@ -33,6 +33,13 @@ async function startBridge(cindy){
     return r.result;
   }
   const save=()=>database.save(ledger);
+  function failureEvidence(err){
+    const frames=String(err?.stack||'').split('\n').slice(1).flatMap(line=>{
+      const match=/(?:^|[/\\(\s])((?:lib[/\\](?:companion-ledger|host-im)\.cjs)|main\.js):(\d{1,6}):(\d{1,6})\)?$/u.exec(line);
+      return match?[match[1].replaceAll('\\','/')+':'+match[2]+':'+match[3]]:[];
+    }).slice(0,8);
+    return {reason:err?.code||'UNCLASSIFIED',error:{requestBytes:err?.requestBytes,requestLimit:err?.requestLimit,frames}};
+  }
   async function rememberDirectory(){
     const body=JSON.stringify({dataDir:config().dataDir||'',ledgerVersion:1});
     if(!(await fetch('/kv',{method:'PUT',body})).ok)throw Error('无法保存 QQ 数据目录');
@@ -48,7 +55,7 @@ async function startBridge(cindy){
   const safeReplyErrors=new Set(['HOST_NOT_READY','气泡无效','回复格式无效','回复字段无效','公开内容需复核','回复含内部格式，已拦截',
     '回复未通过校验，表情编号不在本轮候选中','语音正文无效','合并转发未获当前消息许可或格式无效']);
   const trace=(e,err)=>{
-    diagnose(e,'turn',err.notSent===true?'not_sent':'error',{reason:err.code||'UNCLASSIFIED'});
+    diagnose(e,'turn',err.notSent===true?'not_sent':'error',failureEvidence(err));
     return rpc('trace/append',{roomKey:e?.roomKey||'runtime',kind:'error',stage:'reply',decision:'error',
       message:'QQ 消息未处理',reason:err.code||(safeReplyErrors.has(err.message)?err.message:'UNCLASSIFIED')}).catch(()=>{});
   };
@@ -777,15 +784,17 @@ async function startBridge(cindy){
   const attemptKey=row=>JSON.stringify([row.selfId,row.scope.bindingId,row.roomKey,String(row.messageId)]);
   const hasDeliveryReceipt=row=>Object.hasOwn(ledger.nativeAttempts??{},attemptKey(row))||outbound.hasInboundReceipt(ledger.deliveries,row,row.scope);
   async function reserveNativeAttempt(rows){
-    const attempts=ledger.nativeAttempts??={};
-    const keys=rows.map(attemptKey), time=Date.now();
-    if(keys.some(key=>Object.hasOwn(attempts,key)))return false;
-    for(const key of Object.keys(attempts)){
-      if(time-attempts[key]>=7*86400000||Object.keys(attempts).length+keys.length>512)delete attempts[key];
-    }
-    for(const key of keys)attempts[key]=time;
-    await save();
-    return true;
+    return database.save(ledger,()=>{
+      const previous=ledger.nativeAttempts;
+      const attempts={...previous},keys=rows.map(attemptKey), time=Date.now();
+      if(keys.some(key=>Object.hasOwn(attempts,key)))return false;
+      for(const key of Object.keys(attempts)){
+        if(time-attempts[key]>=7*86400000||Object.keys(attempts).length+keys.length>512)delete attempts[key];
+      }
+      for(const key of keys)attempts[key]=time;
+      ledger.nativeAttempts=attempts;
+      return ()=>{ledger.nativeAttempts=previous;};
+    });
   }
   const recoveries=new Map();
   function scheduleRecovery({s,e,timing,choices,data,allowForward,c}){
@@ -887,7 +896,9 @@ async function startBridge(cindy){
     if(scene.silent){
       if(c.life.enabled&&e.groupId)life.observe(e,s,null,rows,material);
       merged?.report('reply',merged.advice.reply?.choice==='silent');
-      diagnose(e,'turn','silent');decisionLog(e,'group_choice','本轮不插话','skip');await save();return;
+      diagnose(e,'turn','silent');decisionLog(e,'group_choice','本轮不插话','skip');
+      try{await save();}catch(err){diagnose(e,'ledger','error',failureEvidence(err));throw err;}
+      return;
     }
     const traceId=e.traceId;
     e=scene.event;e.traceId=traceId;s=e.scope;if(hasDeliveryReceipt(e))return;await guard(s,e);
@@ -958,7 +969,15 @@ async function startBridge(cindy){
     try{
     prepareWork(e,s,input);
     if(!context.fitsInput(input))return requestCompleteInput(e,s);
-    if(!await reserveNativeAttempt(turn.coalesced?rows:[e]))return;
+    const reserveStarted=Date.now();
+    try{
+      if(!await reserveNativeAttempt(turn.coalesced?rows:[e]))return;
+      diagnose(e,'reserve','ok',{elapsed:Date.now()-reserveStarted});
+    }catch(err){
+      diagnose(e,'reserve',err.code==='LEDGER_OUTCOME_UNKNOWN'?'unknown':'error',
+        {...failureEvidence(err),elapsed:Date.now()-reserveStarted});
+      throw err;
+    }
     s.longReply=format==='forward';
     timing.deferOutput=!!(e.groupId||e.isOwner)&&!directWork&&!e.poke&&!s.relatedSourceIds&&
       !(!e.groupId&&/^\/工作\s/u.test(e.text));
@@ -966,6 +985,7 @@ async function startBridge(cindy){
     let raw;
     try{raw=await host.ask(s,e,input,timing,()=>activeReaders.set(s.taskId,{e,s}));}
     catch(err){
+      if(!s.runId)diagnose(e,'submit','error',failureEvidence(err));
       timing.errorCode=/^[A-Z_]{3,60}$/u.test(err.code)?err.code:'UNCLASSIFIED';
       if(err.code==='IM_OUTPUT_UNAVAILABLE'&&timing.deferOutput&&s.outputId&&Number.isFinite(timing.receipt?.completedAt)){
         diagnose(e,'fetch','missing',{reason:err.code,elapsed:Date.now()-timing.ready,attempts:timing.readAttempts});
@@ -1075,7 +1095,7 @@ async function startBridge(cindy){
       if(activeReaders.get(s.taskId)?.s===s)activeReaders.delete(s.taskId);
       traceTiming(e,timing,timing.end?'ok':chatStatus==='error'?'error':'partial');
       observeRoute({purpose:e.groupId?'group':'canonical',traceId:e.traceId,scope:companion.scopeOf(e),started,
-        requested:timing.requested,runId:s.runId,receipt:timing.receipt,timing,status:chatStatus,event:e});
+        requested:timing.requested,runId:s.runId,receipt:timing.receipt,timing,status:chatStatus,event:s.runId?e:undefined});
     }
   }
   const inbox=inbound.createInbox({handle,trace,config,hasReceipt:hasDeliveryReceipt,prepare:prepareMedia,needsMedia:context.needsMedia});

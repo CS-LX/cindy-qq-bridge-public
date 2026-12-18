@@ -7,7 +7,7 @@ const {Worker} = require('node:worker_threads');
 const {createConfigStore, readConfigFile} = require('../lib/config-store.cjs');
 const {atomicWrite, invalid, record} = require('./session-buffer.cjs');
 const {fault} = require('./scoped-state.cjs');
-const {LedgerStore} = require('./ledger-store.cjs');
+const {LedgerStore,createLedgerTransfers} = require('./ledger-store.cjs');
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 const conflict = '另一实例正在使用该数据目录。请指定独立目录或停用另一实例。';
@@ -82,6 +82,7 @@ function instanceRuntime(entry, write) {
   let thread, lease, configStore, dataDir = '', problem = '';
   let closing, gate = Promise.resolve();
   const pending = new Set();
+  const ledgerTransfers=createLedgerTransfers();
   const emit = value => write(JSON.stringify({jsonrpc: '2.0', ...value}) + '\n');
   const reply = (id, result, error) => {
     if (id === undefined) return;
@@ -178,6 +179,7 @@ function instanceRuntime(entry, write) {
     catch (error) { await release(targetLease); throw error; }
     try { await stop(); }
     finally {
+      ledgerTransfers.clear();
       lease = targetLease;
       dataDir = next;
       await release(oldLease);
@@ -204,10 +206,11 @@ function instanceRuntime(entry, write) {
       const params = req.params || {};
       if (method === 'instance/info') return reply(id, {development: isDevelopment(entry)});
       if (method === 'config/load') return reply(id, await loadConfig(params));
-      if (method === 'ledger/load' || method === 'ledger/save') {
+      if (method === 'ledger/load' || method === 'ledger/save' || ledgerTransfers.has(method)) {
         if (!configStore) throw Error('请先读取 QQ 配置。');
         const ledger = new LedgerStore(dataDir);
-        return reply(id, method === 'ledger/load' ? ledger.load(params) : ledger.save(params));
+        const result=method==='ledger/load'?ledger.load(params):method==='ledger/save'?ledger.save(params):ledgerTransfers.run(method,params,ledger);
+        return reply(id,result);
       }
       if (method.startsWith('config/') && ['config/patch','config/snapshot','config/audit','config/undo'].includes(method)) {
         if (!configStore) throw Error('请先读取 QQ 配置。');
@@ -251,7 +254,7 @@ function instanceRuntime(entry, write) {
     close() {
       if (!closing) closing = gate.then(async () => {
         try { await stop(); }
-        finally { await release(lease); }
+        finally { ledgerTransfers.clear();await release(lease); }
       });
       return closing;
     }

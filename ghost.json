@@ -5,8 +5,8 @@
   "name": "QQ 伙伴通道",
   "description": "把 QQ 私聊和群聊接入 Cindy 伙伴，管理回复范围、群内记忆和待确认事项。",
   "whenToUse": "在配对的伙伴主对话按群、成员、日期、关键词查 QQ 群原话、上下文、PR 意见和反馈。也可管理 QQ 伙伴偏好、日记和已获准工单。",
-  "version": "1.0.14-dev",
-  "releaseNotes": "修复配对主会话作为 Orca Lead 时的群历史查询，以及已完成群聊回复的正文取回。",
+  "version": "1.0.15-dev",
+  "releaseNotes": "修复大账本超出宿主请求上限导致的回复提交失败，保留历史与防重记录，并按阶段展示脱敏错误。",
   "kind": "chip",
   "entry": "main.js",
   "mainView": {

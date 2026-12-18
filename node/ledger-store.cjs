@@ -2,11 +2,13 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const {createHash} = require('node:crypto');
+const {ledgerLimit:LEDGER_BYTES,chunkChars,maxChunks} = require('../lib/companion-ledger.cjs');
 const {maxInboxRows} = require('../lib/inbound.cjs');
-const {atomicWrite, RPC_BYTES, qqId, record} = require('./session-buffer.cjs');
+const {atomicWrite, qqId, record} = require('./session-buffer.cjs');
 const {expect, fault, millis, scopeOf, shape, token} = require('./scoped-state.cjs');
 
-const LEDGER_BYTES = RPC_BYTES - 8 * 1024;
+const digest=value=>createHash('sha256').update(value).digest('hex');
 const roots = ['tickets','quota','deliveries','social','life','memoryResets','jobs','vision','nativeAttempts','workGrants','qqVerification'];
 const lifeKeys = ['rooms','events','cycles','next','period','evidence','last','discoveryReleases',
   'diaryChecked','diaryDate','reminded','reviewDate','latestReview'];
@@ -167,4 +169,72 @@ class LedgerStore {
   }
 }
 
-module.exports={LedgerStore,LEDGER_BYTES};
+function createLedgerTransfers({now=Date.now,ttl=90000}={}){
+  const transfers=new Map();
+  const methods=new Set(['ledger/status','ledger/begin','ledger/chunk','ledger/commit','ledger/abort']);
+  function clear(){for(const row of transfers.values())clearTimeout(row.timer);transfers.clear();}
+  function run(method,input,store){
+    if(method==='ledger/status'){
+      shape(input,[]);
+      const {revision,conversationState}=store.load();
+      return {revision,digest:digest(JSON.stringify(conversationState))};
+    }
+    const bad=()=>{throw fault('LEDGER_TRANSFER_INVALID');};
+    const {id}=input;
+    if(typeof id!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(id))bad();
+    for(const [key,value] of transfers)if(now()>=value.expires){clearTimeout(value.timer);transfers.delete(key);}
+    let row=transfers.get(id);
+    if(method==='ledger/begin'){
+      shape(input,['id','digest','bytes','parts','expectedRevision']);
+      if(typeof input.digest!=='string'||!/^[0-9a-f]{64}$/u.test(input.digest)
+        ||!millis(input.bytes)||input.bytes<2||input.bytes>LEDGER_BYTES
+        ||!millis(input.parts)||input.parts<1||input.parts>maxChunks||!millis(input.expectedRevision))bad();
+      if(row){
+        if(row.digest!==input.digest||row.bytes!==input.bytes||row.parts!==input.parts||row.expectedRevision!==input.expectedRevision)bad();
+      }else{
+        if([...transfers.values()].filter(x=>!x.result).length>=2)throw fault('LEDGER_TRANSFER_BUSY');
+        if(transfers.size>=24){
+          const [oldId,old]=[...transfers].find(([,value])=>value.result);
+          clearTimeout(old.timer);transfers.delete(oldId);
+        }
+        row={...input,expires:now()+ttl,chunks:[],size:0};
+        row.timer=setTimeout(()=>transfers.delete(id),ttl);row.timer.unref?.();
+        transfers.set(id,row);
+      }
+      return {ok:true};
+    }
+    if(method==='ledger/abort'){
+      shape(input,['id']);
+      if(row&&!row.result){clearTimeout(row.timer);transfers.delete(id);}
+      return {ok:true};
+    }
+    if(!row)throw fault('LEDGER_TRANSFER_EXPIRED');
+    if(method==='ledger/chunk'){
+      shape(input,['id','index','text']);
+      const {index,text}=input;
+      if(row.result||!millis(index)||index>=row.parts||typeof text!=='string'||!text||text.length>chunkChars||!text.isWellFormed())bad();
+      if(index<row.chunks.length){
+        if(row.chunks[index]!==text)bad();
+        return {ok:true};
+      }
+      const size=Buffer.byteLength(text);
+      if(index!==row.chunks.length||row.size+size>row.bytes)bad();
+      row.chunks.push(text);row.size+=size;
+      return {ok:true};
+    }
+    shape(input,['id']);
+    if(row.result)return row.result;
+    if(row.chunks.length!==row.parts||row.size!==row.bytes)bad();
+    const text=row.chunks.join('');
+    if(digest(text)!==row.digest)bad();
+    let conversationState;
+    try{conversationState=JSON.parse(text);}catch{bad();}
+    if(JSON.stringify(conversationState)!==text)bad();
+    row.result=store.save({conversationState,expectedRevision:row.expectedRevision});
+    row.chunks=[];
+    return row.result;
+  }
+  return {has:method=>methods.has(method),run,clear};
+}
+
+module.exports={LedgerStore,LEDGER_BYTES,createLedgerTransfers};

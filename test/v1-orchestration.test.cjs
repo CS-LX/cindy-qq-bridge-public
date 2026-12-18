@@ -177,7 +177,7 @@ test('browser entry connects native group turn to approved bot target and verifi
       }
       return {ok:true,result};
     }}};
-  startBrowserBridge({crypto,console,cindy:sdk,
+  startBrowserBridge({crypto,TextEncoder,console,cindy:sdk,
     fetch:async(_,opt)=>{if(opt)assert.ok(!JSON.parse(opt.body).conversationState);return {ok:true,json:async()=>({})};},
     BroadcastChannel:class {addEventListener(_,fn){onMessage=fn;}postMessage(m){posted.push(m);}},
     setInterval:()=>{},setTimeout:(fn,ms)=>setTimeout(fn,ms).unref(),clearTimeout});
@@ -241,7 +241,7 @@ test('native.set_lane_model persists through the versioned store before applying
   }}};
   const code=name=>fs.readFileSync(path.join(__dirname,'..',name),'utf8');
   const posted=[];
-  const sandbox=vm.createContext({crypto,console,cindy:sdk,fetch:async()=>({ok:true,json:async()=>({})}),
+  const sandbox=vm.createContext({crypto,TextEncoder,console,cindy:sdk,fetch:async()=>({ok:true,json:async()=>({})}),
     BroadcastChannel:class{addEventListener(_,fn){onMessage=fn;}postMessage(m){posted.push(m);}},
     document:{createElement:()=>({}),head:{appendChild:el=>{vm.runInContext(code(el.src),sandbox);el.onload();}}},
     setInterval:()=>{},setTimeout:(fn,ms)=>setTimeout(fn,ms).unref(),clearTimeout});
@@ -322,7 +322,7 @@ test('browser RPC configures OneBot without echoing secrets, routes sticker edit
     return {ok:true,result};
   }}};
   const read=name=>fs.readFileSync(path.join(__dirname,'..',name),'utf8');
-  const sandbox=vm.createContext({crypto,console,cindy:sdk,
+  const sandbox=vm.createContext({crypto,TextEncoder,console,cindy:sdk,
     fetch:async(_,opts)=>{if(opts) stored=JSON.parse(opts.body);return {ok:true,json:async()=>stored};},
     BroadcastChannel:class{addEventListener(_,fn){onMessage=fn;}postMessage(m){posted.push(m);}},
     document:{createElement:()=>({}),head:{appendChild:el=>{vm.runInContext(read(el.src),sandbox);el.onload();}}},

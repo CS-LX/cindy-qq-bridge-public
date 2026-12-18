@@ -97,6 +97,7 @@ async function fixture(kv = v3(), initialRooms = {}, runtime = mockRuntime, init
   });
   const imageStore=require('../node/ticket-images.cjs').createTicketImages(configDir,data.jobStore,{now:()=>data.now});
   const ledgerStore=data.ledgerStore=new (require('../node/ledger-store.cjs').LedgerStore)(configDir);
+  const ledgerTransfers=require('../node/ledger-store.cjs').createLedgerTransfers();
   const dailyStore=data.dailyStore=new (require('../node/batch2-store.cjs').Batch2Store)(configDir,{now:()=>data.now});
   if(initialLedger){configStore.load({legacyConfig:kv});data.kv={conversationState:clone(initialLedger)};}
   const sandboxWorker = async (method, params) => {
@@ -111,6 +112,15 @@ async function fixture(kv = v3(), initialRooms = {}, runtime = mockRuntime, init
       case 'ledger/load':return ledgerStore.load({});
       case 'ledger/save':{
         const result=ledgerStore.save(clone(params));data.persisted=clone(params.conversationState);return result;
+      }
+      case 'ledger/status':
+      case 'ledger/begin':
+      case 'ledger/chunk':
+      case 'ledger/abort':
+      case 'ledger/commit':{
+        const result=ledgerTransfers.run(method,params,ledgerStore);
+        if(method==='ledger/commit')data.persisted=ledgerStore.load().conversationState;
+        return result;
       }
       case 'cycle/claim':return dailyStore.claimCycle(params);
       case 'cycle/finish':return dailyStore.finishCycle(params);
@@ -417,7 +427,14 @@ async function fixture(kv = v3(), initialRooms = {}, runtime = mockRuntime, init
       }
       data.hostCalls.push(['tool-result', clone(message)]);
     },
-    node: {request: async ({method, params}) => ({ok: true, result: clone(await sandboxWorker(method, params))})},
+    node: {request: async ({method, params}) => {
+      if(method.startsWith('ledger/')&&Buffer.byteLength(JSON.stringify(params))>256*1024)
+        return {ok:false,errorCode:'INVALID_REQUEST',message:'params 不能超过 262144 字节'};
+      const before=data.ledgerBefore?.(method);
+      if(before)return before;
+      const result=clone(await sandboxWorker(method,params));
+      return data.ledgerAfter?.(method,result)??{ok:true,result};
+    }},
     pickModel: recording('pickModel', () => data.pick || {ok: true, route: modelRoute}),
     targets: {
       list: async () => ({targets: [{id: 'project-a', label: '项目 A', detail: 'C:/repo/a'}]}),
@@ -956,6 +973,46 @@ test('native group routes reuse their own lane and omit obsolete project paths',
   assert.equal(data.host('tasks.create').length,0);
   assert.equal(data.host('targets.send').length,0);
   data.finish('run-2','NO_REPLY');
+});
+
+test('confirmed reservation failure stays before the model and leaves a diagnostic with no chat material',async ()=>{
+  const origin={groupId:'1101',roomKey:'group:1101',senderId:'1401'};
+  const data=await fixture(v3({groupPolicies:{'1101':{mode:'mention'}}}),{}, {...mockRuntime,selfId:'1301'});
+  const marker='SYNTHETIC_CHAT_INPUT';
+  data.ledgerBefore=method=>method==='ledger/save'?
+    {ok:false,errorCode:'INVALID_REQUEST',message:'private diagnostic '+marker}:undefined;
+  data.inbound({...origin,at:true,text:marker});
+  await data.notify('inbox');
+  const failure=await eventually(()=>data.node('diagnostics/record').find(row=>row.stage==='reserve'&&row.status==='error'));
+  assert.equal(failure.reason,'INVALID_REQUEST');
+  assert.ok(failure.error.requestBytes>0);
+  assert.equal(failure.error.requestLimit,262144);
+  assert.ok(failure.error.frames.some(frame=>frame.startsWith('main.js:')));
+  assert.ok(!JSON.stringify(failure.error).includes(marker));
+  assert.equal(data.host('tasks.send').length,0);
+  assert.equal(data.node('send').length,0);
+  assert.ok(!data.node('diagnostics/record').some(row=>row.stage==='generation'));
+  assert.equal(data.ledgerStore.load().conversationState?.nativeAttempts,undefined);
+  data.ledgerBefore=undefined;
+  data.inbound({...origin,at:true,text:'下一轮合成请求'});
+  await data.notify('inbox');
+  await eventually(()=>data.host('tasks.send')[0]);
+  assert.equal(Object.keys(data.persisted.nativeAttempts).length,1);
+  data.finish('run-1','NO_REPLY');
+});
+
+test('silent turn keeps the silent result and separately shows a failed ledger save',async ()=>{
+  const data=await fixture(v3({groupPolicies:{'1101':{mode:'smart'}},smartChimeBatchWindowMs:100}),{}, {...mockRuntime,selfId:'1301'});
+  data.models.push({reply:false,index:0,confidence:1});
+  data.ledgerBefore=method=>method==='ledger/save'?{ok:false,errorCode:'INVALID_REQUEST'}:undefined;
+  data.inbound({groupId:'1101',roomKey:'group:1101',senderId:'1401',text:'一条合成旁聊'});
+  await data.notify('inbox');
+  await eventually(()=>data.timers.some(row=>row.time===data.now+100));
+  data.advance(100);
+  await eventually(()=>data.node('diagnostics/record').find(row=>row.stage==='turn'&&row.status==='silent'));
+  const failure=await eventually(()=>data.node('diagnostics/record').find(row=>row.stage==='ledger'&&row.status==='error'));
+  assert.equal(failure.reason,'INVALID_REQUEST');
+  assert.equal(data.host('tasks.send').length,0);
 });
 
 test('legacy permission preferences cannot promote an owner or another sender on a public group lane', async () => {

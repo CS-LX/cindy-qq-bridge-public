@@ -8,7 +8,7 @@ const {scopeOf} = require('./scoped-state.cjs');
 
 const maxBytes = 768 * 1024;
 const maxAge = 7 * 86400000;
-const stages = new Set(['received','queue','judgment','context','generation','fetch','recovery','delivery','ack','turn','runtime','decision']);
+const stages = new Set(['received','queue','judgment','context','ledger','reserve','submit','generation','fetch','recovery','delivery','ack','turn','runtime','decision']);
 const statuses = new Set(['ok','pending','timeout','empty','too_large','missing','denied','unsupported','error','invalid','degraded',
   'silent','skipped','unverified','accepted','not_sent','unknown','recovered','exhausted','busy','expired']);
 const reasons = new Set(['IM_OUTPUT_UNAVAILABLE','IM_OUTPUT_MISSING','IM_OUTPUT_INVALID','IM_RUN_FAILED','IM_RUN_CANCELLED','IM_RUN_EXPIRED',
@@ -17,6 +17,21 @@ const reasons = new Set(['IM_OUTPUT_UNAVAILABLE','IM_OUTPUT_MISSING','IM_OUTPUT_
   'PROGRESS_UNAVAILABLE','TASK_NOT_FOUND','TASK_RECOVERING','UNSUPPORTED_OPERATION','OUTPUT_EMPTY','JUDGE_BUSY','INPUT_INCOMPLETE',
   'MEDIA_DECODER','LIFE_ORGANIZE','HOST_NOT_READY','ONEBOT_LATE_ACK','ORDER_CHANGED','RECOVERY_LIMIT','RECOVERY_INTERRUPTED','DELIVERY_UNKNOWN','ONEBOT_TIMEOUT','NOT_SENT','UNCLASSIFIED']);
 const durations = ['inbound','queue','judgment','context','generation','fetch','recovery','delivery'];
+const errorMessages={
+  INVALID_REQUEST:'宿主拒绝请求参数。',
+  INVALID_INPUT:'插件数据校验未通过。',
+  REVISION_CONFLICT:'账本版本已经变化，此次提交未写入。',
+  LEDGER_TOO_LARGE:'账本超过持久化容量，此次提交未写入。',
+  LEDGER_TRANSFER_INVALID:'账本分块完整性校验未通过。',
+  LEDGER_TRANSFER_EXPIRED:'账本分块已过期或工作进程已重启。',
+  LEDGER_TRANSFER_FAILED:'账本分块传输未完成，未提交。',
+  LEDGER_TRANSFER_BUSY:'账本分块传输繁忙。',
+  LEDGER_OUTCOME_UNKNOWN:'账本写入结果未确认，请先核对持久记录。',
+  IM_RUN_MISSING:'宿主未返回正式运行编号。',
+  UNCLASSIFIED:'当前阶段发生异常，未取得可公开的分类。',
+};
+for(const code of Object.keys(errorMessages))reasons.add(code);
+const relativeFrame=/^(?:main\.js|lib\/(?:companion-ledger|host-im)\.cjs):[1-9]\d{0,5}:[1-9]\d{0,5}$/u;
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/iu;
 const digest = /^[a-f0-9]{20}$/u;
 const bounded = (value,max) => Number.isSafeInteger(value) && value>=0 && value<=max ? value : null;
@@ -63,6 +78,13 @@ function createTurnDiagnostics(root,{now=Date.now,byteLimit=maxBytes,rowLimit=16
     const item={turn:input.turn,at:stored?bounded(input.at,Number.MAX_SAFE_INTEGER):now(),stage:input.stage,status:input.status};
     if(item.at===null)return;
     if(reasons.has(input.reason))item.reason=input.reason;
+    if(input.error&&['error','unknown','not_sent'].includes(item.status)){
+      const requestBytes=bounded(input.error.requestBytes,16*1024*1024);
+      const requestLimit=bounded(input.error.requestLimit,1024*1024);
+      const frames=Array.isArray(input.error.frames)?input.error.frames.slice(0,8).filter(frame=>typeof frame==='string'&&relativeFrame.test(frame)):[];
+      item.reason??='UNCLASSIFIED';
+      item.error={message:errorMessages[item.reason]??'该阶段未正常完成。',frames,requestBytes,requestLimit};
+    }
     for(const key of ['elapsed','attempts','pages']){const n=bounded(input[key],300000);if(n!==null)item[key]=n;}
     if(input.persona&&typeof input.persona.configured==='boolean'){
       const size=bounded(input.persona.length,32000);
