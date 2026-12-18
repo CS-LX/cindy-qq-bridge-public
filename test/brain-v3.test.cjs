@@ -1949,7 +1949,7 @@ test('a stored reply ID supplies the Worker-resolved image without falling back 
   const quoted='https://multimedia.nt.qq.com/quoted';
   data.recentRefs.push({groupId:'1101',timestamp:data.now-500,images:['https://multimedia.nt.qq.com/unrelated']});
   const {request,context}=await push({text:'这是啥',replyToId:'8123',quote:{senderName:'群友',text:'[图片]',images:[quoted]}});
-  assert.equal(context.quote,'[图片]');
+  assert.deepEqual(context.quote,{speaker:{role:'unknown'},text:'[图片]'});
   assert.deepEqual(data.node('image/fetch').map(row=>row.url),[quoted]);
   assert.equal(request.attachments.length,1);
   assert.equal(data.node('media/recent_refs').length,0);
@@ -2434,7 +2434,7 @@ test('automatic diary and sleep consolidation run once per day in their configur
   const data=await fixture(v3({life:lifeOnly({diaryEnabled:true,diaryHour:12,sleepConsolidationEnabled:true,sleepHour:3}),
     groupPolicies:{[groupId]:{mode:'mention'}}}),{}, {...mockRuntime,selfId:'1301'});
   data.advance(Date.parse('2026-12-07T15:00:00+08:00')-data.now);
-  data.models.push({}, {diary:'我要休息'});
+  data.models.push({});
   data.inbound({at:true,groupId,roomKey:'group:'+groupId,senderId:'1401',text:'白天的真实经历'});
   await data.notify('inbox');
   await eventually(()=>data.host('tasks.send')[0]);
@@ -2455,13 +2455,65 @@ test('automatic diary and sleep consolidation run once per day in their configur
   data.advance(60000);
   await data.tickCadence(30000);
   const once=data.dailyStore.diaryArchives(scope);
-  assert.equal(once[0].day,'2026-12-08');assert.match(once[0].items[0].text,/我要休息/u);
+  assert.equal(once[0].day,'2026-12-08');assert.match(once[0].items[0].text,/群友 1.*「白天的真实经历」/u);
   data.advance(60000);
   await data.tickCadence(30000);
   assert.deepEqual(data.dailyStore.diaryArchives(scope),once);
   assert.equal(data.node('diary/revise').length,1);
-  assert.equal(data.modelCalls.length,2);
+  assert.equal(data.modelCalls.length,1);
   assert.equal(data.node('send').length,0);
+});
+
+test('group speaker, quoted author and companion stay distinct from the owner in replies and diary', async()=>{
+  const groupId='1101',roomKey='group:'+groupId,selfId='1301',owner='1201',member='1401';
+  const legacy={id:'qq:'+roomKey+':old',at:Date.parse('2026-12-07T13:00:00+08:00'),
+    selfId,bindingId:'qq-binding',botId:'local-bot',text:'旧记录作者未知'};
+  const data=await fixture(v3({ownerUins:[owner],groupPolicies:{[groupId]:{mode:'mention'}},
+    life:lifeOnly({diaryEnabled:true,diaryHour:14})}),{}, {...mockRuntime,selfId},{life:{events:[legacy]}});
+  data.advance(Date.parse('2026-12-07T15:00:00+08:00')-data.now);
+  const parse=prompt=>JSON.parse(prompt.slice(prompt.lastIndexOf('\n')+1));
+  async function enter(fields,answer='NO_REPLY'){
+    const n=data.runs.size+1;
+    const row=data.inbound({groupId,roomKey,at:true,senderName:'同名',...fields});
+    data.models.push({reply:true,index:0,confidence:.99});
+    await data.notify('inbox');
+    const turn=await eventually(()=>data.host('tasks.send')[n-1]);
+    const judgment=parse(data.modelCalls.at(-1).prompt);
+    data.finish('run-'+n,answer);
+    await eventually(()=>data.traces.some(trace=>trace.message===(answer==='NO_REPLY'?'主动沉默':'QQ 已接受回复')));
+    await eventually(()=>data.persisted.life.events.some(event=>event.id==='qq:'+row.roomKey+':'+row.messageId));
+    return {row,turn,prompt:parse(turn.context),judgment};
+  }
+  const ownerPrivate=await enter({roomType:'private',groupId:undefined,roomKey:'private:'+owner,senderId:owner,text:'私聊日记专用标记'});
+  assert.equal(ownerPrivate.turn.relay.sender.isOwner,true);
+  const a=await enter({senderId:member,isOwner:true,memberLabels:{role:'owner'},mentionIds:[selfId,owner],text:'甲：今天我丢了样品'},
+    '{"bubbles":["我记下了"]}');
+  assert.equal(a.turn.relay.sender.isOwner,false);
+  assert.equal(a.prompt.currentSpeaker.role,'member');
+  assert.equal(a.prompt.senderLabels.groupRole,'owner');
+  assert.deepEqual(a.prompt.mentions.map(x=>x.role),['companion','owner']);
+  assert.deepEqual(a.judgment.messages[0].mentions.map(x=>x.role),['companion','owner']);
+  assert.equal(a.judgment.messages[0].speaker.role,'member');
+  const b=await enter({senderId:owner,isOwner:false,text:'主人在解释甲的说法',replyToId:a.row.messageId,
+    quote:{senderId:member,senderName:'同名',text:a.row.text}});
+  assert.equal(b.prompt.currentSpeaker.role,'owner');
+  assert.equal(b.prompt.quote.speaker.role,'member');
+  assert.equal(b.prompt.quote.text,a.row.text);
+  assert.notEqual(b.prompt.currentSpeaker.ref,b.prompt.quote.speaker.ref);
+  assert.equal(b.judgment.messages[0].quote.speaker.role,'member');
+  assert.ok(b.prompt.recent.some(entry=>entry.speaker.role==='companion'&&entry.text==='我记下了'));
+  const botQuote=await enter({senderId:member,senderName:'主人',text:'我在回复机器人',
+    quote:{senderId:selfId,senderName:'同名',text:'我记下了'},replyToSelf:true});
+  assert.equal(botQuote.prompt.currentSpeaker.role,'member');
+  assert.equal(botQuote.prompt.quote.speaker.role,'companion');
+  const ownerGroup=await enter({senderId:owner,text:'乙：我今天交了稿'});
+  await data.value('life.trigger_heartbeat',{manual:true});
+  const [diary]=data.node('diary/revise');
+  assert.deepEqual(diary.sourceIds,[ownerPrivate.row,a.row,ownerGroup.row].map(row=>'qq:'+row.roomKey+':'+row.messageId));
+  assert.match(diary.text,/群聊 1 · 群友 1（昵称：同名）：「甲：今天我丢了样品」/u);
+  assert.match(diary.text,/群聊 1 · 主人 2（昵称：同名）：「乙：我今天交了稿」/u);
+  assert.doesNotMatch(diary.text,/旧记录作者未知|主人在解释甲的说法|我在回复机器人|「我记下了」/u);
+  for(const {turn} of [a,b,botQuote,ownerGroup])assert.doesNotMatch(turn.context,/私聊日记专用标记/u);
 });
 
 test('discovery sharing uses the original owner lane, Shanghai quiet hours, quota and two-miss backoff', async () => {
@@ -2673,7 +2725,7 @@ test('the resident cadence organizes old bound evidence, resumes failures, and r
   await data.notify('inbox');await eventually(()=>data.host('tasks.send')[0]);
   data.finish('run-1','NO_REPLY');
   await eventually(()=>data.traces.some(row=>row.message==='主动沉默'));
-  assert.deepEqual(data.persisted.life.events.at(-1).organizerSource,{senderId:'1401',isOwner:false});
+  assert.deepEqual(data.persisted.life.events.at(-1).organizerSource,{senderId:'1401',isOwner:false,label:'群友'});
   data.memberClaim=[{token:'verified-claim'}];
   data.finishMember=({release})=>({member:release?null:{tier:'tagged'}});
   release({remaining:0,changed:true});
@@ -2906,7 +2958,7 @@ test('native context recalls authorized current and quoted members without borro
   data.archive.updateMember({groupId:b,userId:'1402',patch:{displayName:'跨群唯一标识',tags:['隔离哨兵']}},[]);
   const first=await enter('刚才提到旧昵称',a,{quote:{senderId:'1402',senderName:'当前昵称',text:'引用的消息'}});
   assert.match(JSON.stringify(view(first.turn).people),/甲群当前成员[\s\S]*甲群引用成员|甲群引用成员[\s\S]*甲群当前成员/u);
-  assert.match(view(first.turn).quote,/引用的消息/u);
+  assert.match(view(first.turn).quote.text,/引用的消息/u);
   assert.doesNotMatch(first.turn.context,/跨群唯一标识|隔离哨兵/u);
   assert.equal((await data.tool('qq_recall_member',{userId:'1402',groupId:b},first.turn.taskId)).ok,false);
   await quiet(first.number);
@@ -3432,14 +3484,14 @@ test('the public group context opens a native channel without inheriting any leg
 
 test('lifeModelRoute preserves preferences but reports the actual host fast channel when route is unsupported', async () => {
   const groupId = '1101';
-  const data = await fixture(v3({groupPolicies: {[groupId]: {mode: 'mention'}}, life: lifeOnly({diaryEnabled: true, diaryHour: 0})}),
+  const data = await fixture(v3({groupPolicies: {[groupId]: {mode: 'mention'}}, life: lifeOnly()}),
     {}, {...mockRuntime, selfId: '1301'});
 
   async function pulse(label, route) {
     data.advance(86_400_000);
     const count = data.modelCalls.length;
     const index = data.runs.size;
-    data.models.push({}, {diary: label});
+    data.models.push({}, {});
     data.inbound({at: true, groupId, roomKey: 'group:' + groupId, senderId: '1401', text: label});
     await data.notify('inbox');
     await eventually(() => data.host('tasks.send')[index]);
@@ -3447,7 +3499,7 @@ test('lifeModelRoute preserves preferences but reports the actual host fast chan
     await eventually(() => data.traces.filter(row => row.message === '主动沉默').length === index + 1);
     const result = await data.value('life.trigger_heartbeat', {manual: true});
     assert.equal(result.lastHeartbeatAt, data.now);
-    assert.equal(data.node('diary/revise').at(-1).text, label);
+    assert.equal(data.node('diary/revise').length, 0);
     const [social, life] = data.modelCalls.slice(count);
     assert.equal(data.modelCalls.length, count + 2);
     assert.equal(Object.hasOwn(social, 'route'), false);

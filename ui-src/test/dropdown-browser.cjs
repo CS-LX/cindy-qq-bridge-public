@@ -12,6 +12,10 @@ const {pathToFileURL} = require('node:url');
 const root = path.resolve(__dirname, '../..');
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-dropdown-'));
 const screenshotDir = process.env.QQ_DROPDOWN_SCREENSHOTS;
+const manifest = JSON.parse(fs.readFileSync(path.join(root, 'ghost.json'), 'utf8'));
+const publicRepo = 'https://github.com/Rinorsi-xd/cindy-qq-bridge-public';
+const aboutUrls = [publicRepo, publicRepo + '/blob/main/LICENSE', publicRepo + '/issues'];
+const about = 'section[aria-label="关于与开源"]';
 const model = '同名模型 · ' + 'VeryLongModelName'.repeat(7);
 const providerA = 'byok-11111111-1111-4111-8111-111111111111';
 const providerB = 'byok-22222222-2222-4222-8222-222222222222';
@@ -43,7 +47,7 @@ const server = http.createServer(async (req, res) => {
     }
     return json(res, {ok:true,data});
   }
-  if (!/^\/ui\/(?:main-view\.html|assets\/[\w.\-]+)$/u.test(url.pathname)) return res.writeHead(404).end();
+  if (!/^\/ui\/(?:(?:main-view|settings)\.html|assets\/[\w.\-]+)$/u.test(url.pathname)) return res.writeHead(404).end();
   const file = path.join(root, url.pathname.slice(1));
   if (!fs.existsSync(file)) return res.writeHead(404).end();
   const mime = {'.js':'application/javascript','.css':'text/css','.html':'text/html; charset=utf-8'};
@@ -123,10 +127,53 @@ async function run() {
       const {data} = await cd('Page.captureScreenshot',{format:'png'});
       fs.writeFileSync(path.join(screenshotDir,label+'.png'),Buffer.from(data,'base64'));
     };
+    const verifyAbout = async () => {
+      const section = `document.querySelector(${JSON.stringify(about)})`;
+      await until(() => evaluate('!!' + section), 'about section');
+      const before = actions.filter(action => action.action === 'patch_config').length;
+      const addresses = await evaluate(`[...${section}.querySelectorAll('a')].map(a => a.href)`);
+      assert.deepEqual(addresses, aboutUrls);
+      assert.ok(await evaluate(`(() => {
+        const card = ${section};
+        return card.parentElement.lastElementChild === card && !card.closest('details, [hidden]') &&
+          card.querySelector('code').textContent === ${JSON.stringify(manifest.version)} &&
+          [...card.querySelectorAll('a')].every(link => !link.target || link.target === '_self') &&
+          [...card.querySelectorAll('button')].every(button => button.type === 'button') &&
+          card.getBoundingClientRect().right <= innerWidth && card.scrollWidth <= card.clientWidth;
+      })()`));
+      assert.deepEqual(await evaluate('window.aboutClicks'), []);
+      for (let i = 0; i < aboutUrls.length; i++) {
+        await evaluate(`${section}.querySelectorAll('a')[${i}].focus()`);
+        await cd('Input.dispatchKeyEvent', {type:'keyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13,text:'\r'});
+        await cd('Input.dispatchKeyEvent', {type:'keyUp',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
+      }
+      assert.deepEqual(await evaluate('window.aboutClicks'), aboutUrls);
+      assert.ok(await evaluate("location.hostname === '127.0.0.1'"));
+      await evaluate(`${section}.querySelectorAll('button')[0].click()`);
+      await until(async () => await evaluate('window.copiedAboutLink') === publicRepo, 'clipboard success');
+      await evaluate(`window.rejectAboutCopy = true; ${section}.querySelectorAll('button')[2].click()`);
+      await until(() => evaluate(`(() => {
+        const input = ${section}.querySelector('input[readonly]');
+        return input?.value === ${JSON.stringify(aboutUrls[2])} && document.activeElement === input &&
+          input.selectionStart === 0 && input.selectionEnd === input.value.length;
+      })()`), 'manual copy fallback');
+      assert.equal(actions.filter(action => action.action === 'patch_config').length, before);
+    };
     await cd('Page.enable');
     await cd('Page.addScriptToEvaluateOnNewDocument',{source:`window.BroadcastChannel=class extends EventTarget{
       postMessage(message){fetch('/sim-rpc',{method:'POST',body:JSON.stringify(message)}).then(r=>r.json()).then(result=>
-        this.dispatchEvent(new MessageEvent('message',{data:{dir:'brain->ui',reqId:message.reqId,...result}})));}};`});
+        this.dispatchEvent(new MessageEvent('message',{data:{dir:'brain->ui',reqId:message.reqId,...result}})));}};
+      window.aboutClicks = [];
+      document.addEventListener('click', event => {
+        const anchor = event.target.closest(${JSON.stringify(about + ' a')});
+        if (!anchor) return;
+        event.preventDefault();
+        window.aboutClicks.push(anchor.href);
+      });
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { async writeText(text) {
+        if (window.rejectAboutCopy) throw Error('Clipboard disabled');
+        window.copiedAboutLink = text;
+      } } });`});
     for (const width of [320,880,1440]) for (const theme of ['light','dark']) {
       snapshot = structuredClone(seed);
       snapshot.config.emotionDecisionModel = {model:'test-model-a',providerId:providerA};
@@ -148,6 +195,7 @@ async function run() {
       await click('工作台');
       await until(()=>evaluate("document.querySelector('main')?.innerText.includes('伙伴工作台')"),'workbench');
       assert.ok(await evaluate("!document.querySelector('main').innerText.includes('能力状态')"));
+      assert.equal(await evaluate(`document.querySelector(${JSON.stringify(about)}) === null`), true);
       await evaluate(button('已支持的能力')+'.focus()');
       await cd('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13,text:'\r'});
       await cd('Input.dispatchKeyEvent',{type:'keyUp',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
@@ -222,7 +270,14 @@ async function run() {
       await until(()=>snapshot.config.stickerSendMode==='off','sticker settings');
       assert.equal(await evaluate("document.querySelectorAll('select').length"),0);
       assert.ok(await evaluate('document.documentElement.scrollWidth<=innerWidth'));
-      console.log(`${theme} ${width}px capabilities, dropdowns and model save/reopen passed`);
+      await verifyAbout();
+      await cd('Page.navigate',{url:'http://127.0.0.1:'+server.address().port+'/ui/settings.html?theme='+theme});
+      await verifyAbout();
+      await until(()=>evaluate('!!'+button('保存')+' && !'+button('保存')+'.disabled'),'quick settings save');
+      const beforeSave = actions.filter(action => action.action === 'patch_config').length;
+      await click('保存');
+      await until(()=>actions.filter(action => action.action === 'patch_config').length === beforeSave + 1,'quick settings saved');
+      console.log(`${theme} ${width}px capability, settings, links and copy checks passed`);
     }
     await cd('Page.navigate',{url:'http://127.0.0.1:'+server.address().port+'/ui/main-view.html?theme=dark&tab=capabilities'});
     await until(()=>evaluate("document.querySelector('main h2')?.textContent==='已支持的能力'"),'capability deep link');

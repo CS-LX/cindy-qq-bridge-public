@@ -86,9 +86,10 @@ function validateLedger(value) {
         (event.sourceAt===undefined||millis(event.sourceAt)) && typeof event.text==='string');
       scopeOf({selfId:event.selfId,bindingId:event.bindingId,botId:event.botId,roomKey:owner[1]});
       if(event.organizerSource!==undefined){
-        const {senderId,isOwner}=event.organizerSource;
-        shape(event.organizerSource,['senderId','isOwner']);
+        const {senderId,isOwner,label}=event.organizerSource;
+        shape(event.organizerSource,['senderId','isOwner','label']);
         expect(qqString(senderId)&&typeof isOwner==='boolean'&&millis(event.sourceAt)&&event.text.length<=180&&
+          (label===undefined||typeof label==='string'&&label.length<=40)&&
           (!owner[1].startsWith('private:')||owner[1]==='private:'+senderId&&isOwner));
       }
     }

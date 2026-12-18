@@ -16,7 +16,7 @@ import { SettingsView } from './views/SettingsView';
 import { CompanionWorkView } from './views/CompanionWorkView';
 import { CapabilitiesView } from './views/CapabilitiesView';
 import { TraceView } from './views/TraceView';
-import { version as pluginVersion } from '../package.json';
+import { version as pluginVersion } from '../../ghost.json';
 
 export function App() {
   const [snap, setSnap] = useState<AppSnapshot | null>(null);

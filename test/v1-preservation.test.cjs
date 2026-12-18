@@ -221,7 +221,7 @@ test('group context and social prompts mask sensitive fields in quotes, forwarde
   const all=JSON.stringify([prompt,input,data]);
   assert.doesNotMatch(all,/owner@example|fixture-private|fixture-token|fixture-key|private\.txt/u);
   assert.match(input.text,/计划改到周四 \[邮箱\]/u);
-  assert.equal(data.quote,'[凭据]');
+  assert.deepEqual(data.quote,{speaker:{role:'unknown'},text:'[凭据]'});
   assert.match(data.forward[0],/受保护链接/u);
   assert.match(data.files[0].preview,/报告结尾 \[本机路径\]/u);
 });

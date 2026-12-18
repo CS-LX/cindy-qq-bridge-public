@@ -23,6 +23,7 @@ import { ExploreSettings } from '../components/ExploreSettings';
 import { PersonaSettings } from '../components/PersonaSettings';
 import { EmotionModelSetting } from '../components/EmotionModelSetting';
 import { Dropdown, hourOptions } from '../components/Dropdown';
+import { AboutOpenSource } from '../components/AboutOpenSource';
 
 interface SettingsViewProps {
   snap: AppSnapshot;
@@ -689,6 +690,7 @@ export function SettingsView({
           </div>
         ) : null}
       </div>
+      <AboutOpenSource />
     </div>
   );
 }

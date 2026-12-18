@@ -5,8 +5,8 @@
   "name": "QQ 伙伴通道",
   "description": "把 QQ 私聊和群聊接入 Cindy 伙伴，管理回复范围、群内记忆和待确认事项。",
   "whenToUse": "在伙伴主对话调整 QQ 兴趣、日记和工作偏好，查看获准处理的群反馈，验证后向来源群发布公开结论。",
-  "version": "1.0.6-dev",
-  "releaseNotes": "工作台的能力状态移到「已支持的能力」，逐项展示本机回归与真实回执。工单进度在派发前核对，本机 Claude Code / Pi 工具钩子只做即时授权检查和关联记录。",
+  "version": "1.0.8-dev",
+  "releaseNotes": "设置底部新增「关于与开源」，展示本机插件版本，并提供公开仓库、MIT 许可证和问题反馈链接。",
   "kind": "chip",
   "entry": "main.js",
   "mainView": {

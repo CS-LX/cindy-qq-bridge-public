@@ -403,7 +403,8 @@ function parseEvent(raw, own = false) {
   const from = {selfId, senderId, senderName, timestamp: timestamp > 0 && timestamp <= 8.64e15 ? timestamp : Date.now(),
     roomType: groupId ? 'group' : 'private', roomKey: groupId ? `group:${groupId}` : `private:${senderId}`};
   const reply = segments.find(segment => segment.type === 'reply' && messageId(segment.data?.id));
-  const at = segments.some(segment => segment.type === 'at' && qqId(segment.data?.qq) === selfId);
+  const mentions = [...new Set(segments.filter(segment => segment.type === 'at').map(segment => qqId(segment.data?.qq)).filter(Boolean))];
+  const at = mentions.includes(selfId);
   const facesOf=kind=>[...new Set(segments.filter(x=>x.type==='face'&&faceKind(x.data)===kind)
     .map(x=>faceId(x.data?.id)).filter(Boolean))].slice(0,12);
   const boundedText=textTruncated&&!poke&&!reply&&(!Array.isArray(wireMessage)||wireMessage.length<=200)&&segments.length<198&&
@@ -413,7 +414,8 @@ function parseEvent(raw, own = false) {
     text: clip(text,4000),...(textTruncated?{textTruncated:true}:{}),
     messageId: messageId(raw.message_id), ...(reply ? {replyToId: messageId(reply.data.id)} : {}),
     hasAttachment: segments.some(segment => !['text', 'at', 'reply', 'face'].includes(segment.type)),
-    images: imagesOf(segments), links: linksOf(segments), faces:facesOf('ordinary'),superFaces:facesOf('super'),at,poke}, segments,boundedText};
+    images: imagesOf(segments), links: linksOf(segments), faces:facesOf('ordinary'),superFaces:facesOf('super'),
+    ...(mentions.length?{mentionIds:mentions.slice(0,8)}:{}),at,poke}, segments,boundedText};
 }
 
 function splitText(text, target, count = Infinity) {

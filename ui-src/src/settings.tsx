@@ -5,6 +5,7 @@ import './styles/app.css';
 import type { AppSnapshot, CarrierType } from './types';
 import { onStatePush, rpc, wakeBrain } from './lib/bridge';
 import { InsetRow, MacButton, MacSegmented, MacSwitch, Pill, SectionTitle, TagInput } from './components/ui';
+import { AboutOpenSource } from './components/AboutOpenSource';
 
 function QuickSettings() {
   const [snap, setSnap] = useState<AppSnapshot | null>(null);
@@ -206,6 +207,7 @@ function QuickSettings() {
           </MacButton>
         </div>
       </div>
+      <AboutOpenSource />
     </div>
   );
 }

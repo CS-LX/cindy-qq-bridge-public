@@ -128,14 +128,16 @@ test('review: reopen an empty evening only with evidence, resume after midnight,
     const life=start();await life.heartbeat();
     const skipped=store.listCycles({scope,kind:'diary'}).items.find(c=>c.slot===date);assert.equal(skipped.reason,'no_evidence');
     clock.time+=3600000;await life.heartbeat();assert.equal(writes,0);
-    state.events=[{...scope,id:'qq:private:1401:'+date,at:clock.time,text:'真实的经历'}];
+    state.events=[{...scope,id:'qq:group:1101:'+date,at:clock.time,text:'真实的经历',organizerSource:{senderId:'1401',isOwner:false}}];
     if(!late){
       await createCycles(options).diary({day:date,kind:'self',text:'亲笔记录',reason:'补写',expectedRevision:0},'manual');
       clock.time+=7200000;
     }
     const restored=late?life:start();await restored.heartbeat();clock.time+=60000;await restored.heartbeat();
-    assert.equal(reviews,1);assert.equal(writes,late?1:0);
-    assert.equal(store.readDiary({scope,day:date,kind:'self'}).diary.text,late?'补录':'亲笔记录');
+    assert.equal(reviews,1);assert.equal(writes,0);
+    const text=store.readDiary({scope,day:date,kind:'self'}).diary.text;
+    if(late)assert.match(text,/群友 1：「真实的经历」/u);
+    else assert.equal(text,'亲笔记录');
     assert.equal(calls.filter(([m,p])=>m==='cycle/claim'&&p.slot===date&&p.reopenNoEvidence).length,2);
   }
 });

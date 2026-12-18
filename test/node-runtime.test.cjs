@@ -625,10 +625,10 @@ test('Worker quotes use the currently logged-in account, the exact room and safe
       user_id:18,sender:{nickname:'当前来源'},message:'已核实原消息 '+id}};
   });
   const methods=worker.methods;
-  const cfg={carrier:'external',groupPolicies:{123:{mode:'mention'},456:{mode:'mention'}}};
+  const cfg={carrier:'external',ownerUins:['18'],groupPolicies:{123:{mode:'mention'},456:{mode:'mention'}}};
   const waitAccount=id=>until(async()=>{const {runtime}=await methods.state();return runtime.loggedIn&&runtime.selfId===String(id);});
   const event=(socket,account,id,group,message)=>socket.event({post_type:'message',message_type:'group',self_id:account,
-    group_id:group,message_id:id,user_id:17,message});
+    group_id:group,message_id:id,user_id:17,sender:{nickname:'主人',role:'owner'},message});
   const text=value=>({type:'text',data:{text:value}});
   const reply=id=>({type:'reply',data:{id}});
   const at=id=>({type:'at',data:{qq:String(id)}});
@@ -640,7 +640,7 @@ test('Worker quotes use the currently logged-in account, the exact room and safe
 
   methods.config({...cfg,wsUrl:current.url});
   await waitAccount(43);
-  event(current,43,82,123,[at(43),reply(71)]);
+  event(current,43,82,123,[at(43),at(18),reply(71)]);
   event(current,43,71,123,[text('当前账号缓存正文'),{type:'image',data:{url:'https://multimedia.nt.qq.com/current'}}]);
   event(current,43,83,123,[at(43),reply(71)]);
   event(current,43,84,123,[at(43),reply(73)]);
@@ -649,8 +649,13 @@ test('Worker quotes use the currently logged-in account, the exact room and safe
   const rows=[];
   await until(()=>{rows.push(...methods.inbox({}));return rows.length===5;});
   assert.equal(rows[0].quote.text,'已核实原消息 71');
+  assert.equal(rows[0].quote.senderId,'18');
+  assert.equal(rows[0].isOwner,false);
+  assert.equal(rows[0].memberLabels.role,'owner');
+  assert.deepEqual(rows[0].mentionIds,['43','18']);
   assert.deepEqual(rows[0].quote.images,[]);
   assert.equal(rows[1].quote.text,'当前账号缓存正文[图片]');
+  assert.equal(rows[1].quote.senderId,'17');
   assert.deepEqual(rows[1].quote.images,['https://multimedia.nt.qq.com/current']);
   assert.ok(rows.slice(2).every(row=>!row.quote));
   assert.doesNotMatch(JSON.stringify(rows),/旧账号|旧记录|multimedia\.nt\.qq\.com\/(?:stale|legacy)/u);
