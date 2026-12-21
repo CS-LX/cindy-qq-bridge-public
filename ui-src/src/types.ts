@@ -281,6 +281,17 @@ export interface PublicEventItem {
   at: number;
 }
 
+export interface MemberRelationship {
+  score: number;
+  level: string;
+  count: number;
+  dates: number;
+  interaction: number;
+  continuity: number;
+  trust: number;
+  facts: {address?: string; likes?: string[]; boundaries?: string[]; jokes?: string[]};
+}
+
 export interface MemoryTimelineItem {
   revision?: number;
   id: string;
@@ -297,6 +308,7 @@ export interface MemoryTimelineItem {
   eventKind?: string;
   interactionCount?: number;
   pairedCount?: number;
+  relationship?: MemberRelationship;
   sourceIds?: string[];
   organized?: { id: string; roomKey: string; kind: 'memories' | 'experiences'; updatedAt: number };
 }
