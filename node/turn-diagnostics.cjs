@@ -8,11 +8,11 @@ const {scopeOf} = require('./scoped-state.cjs');
 
 const maxBytes = 768 * 1024;
 const maxAge = 7 * 86400000;
-const stages = new Set(['received','queue','judgment','context','ledger','reserve','submit','generation','fetch','recovery','delivery','ack','turn','runtime','decision']);
+const stages = new Set(['policy','received','queue','judgment','context','ledger','reserve','submit','generation','fetch','recovery','delivery','ack','turn','runtime','decision']);
 const statuses = new Set(['ok','pending','timeout','empty','too_large','missing','denied','unsupported','error','invalid','degraded',
   'silent','skipped','unverified','accepted','not_sent','unknown','recovered','exhausted','busy','expired']);
 const reasons = new Set(['IM_OUTPUT_UNAVAILABLE','IM_OUTPUT_MISSING','IM_OUTPUT_INVALID','IM_RUN_FAILED','IM_RUN_CANCELLED','IM_RUN_EXPIRED',
-  'IM_RUN_REJECTED','IM_RUN_CHANGED','IM_BINDING_CHANGED','IM_SCOPE_EXPIRED','IM_SESSION_CHANGED','PERMISSION_DENIED','ROUTE_UNAVAILABLE',
+  'IM_RUN_REJECTED','IM_RUN_CHANGED','GROUP_POLICY_CHANGED','IM_BINDING_CHANGED','IM_SCOPE_EXPIRED','IM_SESSION_CHANGED','PERMISSION_DENIED','ROUTE_UNAVAILABLE',
   'REMOTE_ROUTE_UNSUPPORTED','ONESHOT_ROUTE_UNSUPPORTED','ROUTE_MISMATCH','RESPONSE_TOO_LARGE','PAYLOAD_TOO_LARGE','TIMEOUT','NOT_FOUND',
   'NO_CANDIDATE','BAD_MODEL_OUTPUT','RATE_LIMITED','INVALID_PARAMS','CANCELLED','JUDGE_FAILED',
   'PROGRESS_UNAVAILABLE','TASK_NOT_FOUND','TASK_RECOVERING','UNSUPPORTED_OPERATION','OUTPUT_EMPTY','JUDGE_BUSY','INPUT_INCOMPLETE',
@@ -79,6 +79,11 @@ function createTurnDiagnostics(root,{now=Date.now,byteLimit=maxBytes,rowLimit=16
     const item={turn:input.turn,at:stored?bounded(input.at,Number.MAX_SAFE_INTEGER):now(),stage:input.stage,status:input.status};
     if(item.at===null)return;
     if(reasons.has(input.reason))item.reason=input.reason;
+    const policy=input.policy;
+    if(policy&&['ignore','observe','mention','smart'].includes(policy.mode)&&['at','reply','none'].includes(policy.source)&&
+      ['observe_only','requires_platform_address','disabled','member_disabled','mode_changed','allowed'].includes(policy.reason)){
+      item.policy={mode:policy.mode,source:policy.source,reason:policy.reason};
+    }
     if(input.error&&['error','unknown','not_sent'].includes(item.status)){
       const requestBytes=bounded(input.error.requestBytes,16*1024*1024);
       const requestLimit=bounded(input.error.requestLimit,1024*1024);
@@ -113,6 +118,7 @@ function createTurnDiagnostics(root,{now=Date.now,byteLimit=maxBytes,rowLimit=16
     }
     return item;
   }
+  const policyLimit=Math.min(120,Math.max(1,Math.floor(rowLimit/8)));
   function prune(){
     const data=load();
     data.rows=data.rows.filter(row=>row.item.at>now()-maxAge&&row.item.at<=now()).slice(-rowLimit);
@@ -129,6 +135,10 @@ function createTurnDiagnostics(root,{now=Date.now,byteLimit=maxBytes,rowLimit=16
     const item=project(input);
     if(!item)return;
     const key=scopeKey(input.scope);
+    if(item.stage==='policy'){
+      const indices=buffer.rows.flatMap((row,index)=>row.item.stage==='policy'?[index]:[]);
+      if(indices.length>=policyLimit)buffer.rows.splice(indices[0],1);
+    }
     buffer.rows.push({key,item});
     if(buffer.rows.length>rowLimit)buffer.rows.splice(0,buffer.rows.length-rowLimit);
     if(!timer){timer=setTimeout(flush,400);timer.unref?.();}

@@ -207,15 +207,17 @@ test('owner jokes with model feedback never dispatch without separate approval',
   await tickets.resolve(t.id,'approve');assert.equal(calls.length,1);assert.equal(t.status,'in_progress');
 });
 
-test('mention accepts a direct name only in the message body, not narration or forwarded text',()=>{
+test('mention requires QQ platform evidence while smart can still recognize a name',()=>{
   const {transportConfig}=require('../lib/inbound.cjs');
   const settings={...c,botName:'小汐',groupPolicies:{[groupId]:{mode:'mention'}}};
-  const check=text=>identify({...event,at:false,text,forwardText:'小汐，你好',quote:{text:'小汐，来玩'}},runtime,settings);
-  assert.equal(transportConfig(settings).groupPolicies[groupId].mode,'smart');
-  assert.equal(settings.groupPolicies[groupId].mode,'mention');
-  for(const text of ['小汐，今天忙吗','  小汐！','小汐','小汐 在吗']) assert.equal(check(text).directed,true);
-  for(const text of ['他们说小汐很聪明','小汐昨天不在','小汐：转述文字','小汐的照片','小汐 今天没来','“小汐，你好”','随便看看']) assert.equal(check(text),null);
-  assert.equal(identify({...event,at:false,text:'A+B，来玩'},runtime,{...settings,botName:'A+B'}).directed,true);
+  const common={...event,at:false,text:'小汐，今天忙吗'};
+  assert.equal(transportConfig(settings).groupPolicies[groupId].mode,'mention');
+  for(const fake of [common,{...common,at:true},{...common,formatContinuation:true},{...common,directed:true},
+    {...common,replyToSelf:true,replyToId:'42',quote:{senderId:common.selfId}},
+    {...common,poke:true,hasAttachment:true}])assert.equal(identify(fake,runtime,settings),null);
+  assert.equal(identify({...common,at:true,qqTrigger:'at'},runtime,settings).directed,true);
+  assert.equal(identify({...common,replyToSelf:true,replyToId:'42',qqTrigger:'reply'},runtime,settings).directed,true);
+  assert.equal(identify(common,runtime,{...settings,groupPolicies:{[groupId]:{mode:'smart'}}}).directed,true);
 });
 
 test('native.set_lane_model persists through the versioned store before applying, next turn and restart keep it',async t=>{

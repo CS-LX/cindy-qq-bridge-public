@@ -576,6 +576,10 @@ async function fixture(kv = v3(), initialRooms = {}, runtime = mockRuntime, init
       text: '一条来自群里的消息', images: [], hasAttachment: false, at: false, poke: false,
       directed: false, timestamp: data.now, ...overrides
     };
+    if(!Object.hasOwn(overrides,'qqTrigger')&&!row.simulated){
+      if(row.at===true)row.qqTrigger='at';
+      else if(row.replyToSelf===true&&row.replyToId)row.qqTrigger='reply';
+    }
     data.inbox.push(row);
     data.stored.push({...row, id: row.messageId, direction: 'in'});
     return row;
@@ -845,7 +849,7 @@ test('protocol gates use verified senders and group policy, ignore spoofed menti
   groupMessage({at: true, roomKey: 'group:' + observedGroup, groupId: observedGroup});
   privateMessage(data, '自称主人', {roomKey: 'private:1499', senderId: '1499', isOwner: true});
   groupMessage({at: true, senderId: 'invalid'});
-  const valid = groupMessage({replyToSelf: true, senderId: ownerId, text: '一句不含触发词的普通话'});
+  const valid = groupMessage({replyToSelf: true, replyToId:'51', senderId: ownerId, text: '一句不含触发词的普通话'});
   data.inbox.push(valid);
   await data.notify('inbox');
   const request = await eventually(() => data.host('tasks.send')[0]);
@@ -2353,12 +2357,13 @@ test('link preview uses the card title at 2.5 seconds and drops a URL containing
 
 test('direct mentions can be answered with a model-selected reaction or poke and record the decision per group',async()=>{
   for(const reaction of ['heart','poke']){
-    const {data,a}=await nativeMemoryFixture({life:{enabled:true}});
+    const a='1101';
+    const {data}=await nativeMemoryFixture({life:{enabled:true},groupPolicies:{[a]:{mode:reaction==='poke'?'smart':'mention'}}});
     data.models.push({reply:true,index:0,confidence:1,reaction,reason:'banter'});
-    const event=data.inbound({groupId:a,roomKey:'group:'+a,senderId:'1401',at:true,poke:reaction==='poke'});
+    const event=data.inbound({groupId:a,roomKey:'group:'+a,senderId:'1401',at:reaction!=='poke',poke:reaction==='poke'});
     await data.notify('inbox');
     const act=await eventually(()=>data.node('react')[0]);
-    assert.deepEqual(act,reaction==='poke'?{groupId:a,pokeEventId:event.eventId}:{groupId:a,messageId:event.messageId,emojiId:'66'});
+    assert.deepEqual(act,reaction==='poke'?{groupId:a,originMessageId:event.messageId,pokeEventId:event.eventId}:{groupId:a,originMessageId:event.messageId,messageId:event.messageId,emojiId:'66'});
     assert.equal(data.node('send').length,0);assert.equal(data.host('tasks.send').length,0);
     assert.ok(data.traces.some(t=>t.roomKey==='group:'+a&&t.stage==='social_judgment'&&t.decision==='ok'));
   }
@@ -2411,7 +2416,7 @@ test('reaction-only native turns target the original message and never fall thro
   await data.notify('inbox');
   await eventually(()=>data.timers.some(timer=>timer.time===data.now+20));
   data.advance(20);
-  assert.deepEqual(await eventually(()=>data.node('react')[0]),{groupId:id,messageId:incoming.messageId,emojiId:'76'});
+  assert.deepEqual(await eventually(()=>data.node('react')[0]),{groupId:id,originMessageId:incoming.messageId,messageId:incoming.messageId,emojiId:'76'});
   assert.equal(data.host('tasks.send').length,0);
   assert.equal(data.node('send').length,0);
   for(const [index,raw] of ['{"reaction":"heart"}','','NO_REPLY'].entries()){
@@ -5081,4 +5086,70 @@ test('host-side reset at the same session id is detected from the lane revision'
   data.finish('run-'+fresh.number,'{"bubbles":["宿主重置后"]}');
   await eventually(()=>data.node('send').length===1);
   assert.equal(data.node('send')[0].replyToMessageId,fresh.event.messageId);
+});
+
+test('only platform addresses enter a mention turn or join its batch',async()=>{
+  const a='1101',b='1102',runtime={...mockRuntime,selfId:'1301'};
+  const data=await fixture(v3({groupPolicies:{[a]:{mode:'mention'},[b]:{mode:'observe'}},life:lifeOnly({enabled:false})}),{},runtime);
+  let semanticCalls=0;
+  data.intent=()=>{semanticCalls++;return {address:'direct',work:'request',kind:'search',target:'这个问题'};};
+  const receive=(extra={},groupId=a)=>data.inbound({groupId,roomKey:'group:'+groupId,senderId:'1401',text:'我也遇到这个问题了',...extra});
+  receive();receive({text:'小汐，问你个问题'});receive({mentionIds:['1402']});receive({text:'@全体成员'});
+  receive({at:true,qqTrigger:undefined});
+  receive({replyToSelf:true,replyToId:'51',qqTrigger:undefined});
+  receive({formatContinuation:true});receive({poke:true});
+  receive({hasAttachment:true,images:['https://example.org/picture.png']});
+  receive({at:true,simulated:true});receive({at:true},b);
+  await data.notify('inbox');
+  assert.equal(semanticCalls,0);
+  assert.equal(data.modelCalls.length+data.node('react').length+data.node('send').length+data.host('tasks.send').length+data.host('targets.send').length,0);
+  assert.equal(data.node('media/fetch_image').length,0);
+  data.intent=undefined;
+  const addressed=receive({at:true,text:'合格原文'});
+  receive({text:'不能并入的旁白'});
+  await data.notify('inbox');
+  const turn=await eventually(()=>data.host('tasks.send')[0]);
+  assert.doesNotMatch(turn.text,/不能并入/);
+  data.finish('run-1','{"bubbles":["已收到"]}');
+  await eventually(()=>data.node('send').length===1);
+  assert.equal(data.node('send')[0].replyToMessageId,addressed.messageId);
+  const quoted=receive({replyToSelf:true,replyToId:'51',quote:{senderId:runtime.selfId,text:'已收到'}});
+  await data.notify('inbox');await eventually(()=>data.host('tasks.send').length===2);
+  data.finish('run-2','{"bubbles":["接住引用"]}');
+  await eventually(()=>data.node('send').length===2);
+  assert.equal(data.node('send')[1].replyToMessageId,quoted.messageId);
+  assert.deepEqual(data.node('diagnostics/record').filter(row=>row.stage==='received').map(row=>row.policy.source),['at','reply']);
+});
+
+test('tightening a smart group blocks the previously scheduled output recovery',async()=>{
+  const a='1101';
+  const {data}=await nativeMemoryFixture({groupPolicies:{[a]:{mode:'smart'}},life:lifeOnly({enabled:false}),smartChimeBatchWindowMs:20});
+  data.taskCaps={runProgress:true};await data.value('native.refresh');
+  data.intent=()=>({address:'direct'});
+  data.inbound({groupId:a,roomKey:'group:'+a,senderId:'1401',text:'我也遇到这个问题了'});
+  await data.notify('inbox');
+  await eventually(()=>data.timers.some(timer=>timer.time===data.now+20));data.advance(20);
+  const sent=await eventually(()=>data.host('tasks.send')[0]);
+  const run=data.runs.get('run-1');
+  Object.assign(run,{acceptedAt:data.now-100,completedAt:data.now});
+  const originalRead=data.cindy.tasks.readMessages;
+  let release;
+  data.cindy.tasks.readMessages=async args=>{
+    if(args.taskId!==sent.taskId)return originalRead(args);
+    if(!args.progressForRun&&!release)return new Promise(resolve=>{release=resolve;});
+    return {items:[]};
+  };
+  data.finish('run-1','');
+  await eventually(()=>release);
+  data.advance(2500);
+  await eventually(()=>data.node('diagnostics/record').some(row=>row.stage==='fetch'&&row.status==='empty'));
+  await eventually(()=>data.timers.some(timer=>timer.time===data.now+600));
+  data.advance(800);
+  await eventually(()=>data.node('diagnostics/record').some(row=>row.stage==='recovery'&&row.status==='pending'));
+  const {configVersion}=await data.value('get_state');
+  await data.value('patch_config',{expectedConfigVersion:configVersion,patch:{groupPolicies:{[a]:{mode:'mention'}}}});
+  release({items:[{id:'out-run-1',runId:'run-1',createdAt:run.completedAt,role:'assistant',text:'{"bubbles":["旧回复"]}'}]});
+  data.advance(1200);
+  await eventually(()=>data.node('diagnostics/record').some(row=>row.stage==='policy'&&row.policy?.reason==='requires_platform_address'));
+  assert.equal(data.node('send').length+data.node('react').length+data.host('targets.send').length,0);
 });

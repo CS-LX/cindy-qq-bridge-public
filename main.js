@@ -143,19 +143,31 @@ async function startBridge(cindy){
     if(memoryRetry||!ledger.memoryResets.all&&!ledger.memoryResets.groups.length) return;
     memoryRetry=queueMemory(resetMemoryLanes).catch(log).finally(()=>{memoryRetry=null;});
   }
+  function verifyGroupMode(e){
+    if(!e.groupId)return;
+    const policy=inbound.groupAdmission(e,config());
+    const allowed=e.proactive?policy.mode==='smart':e.restoredGroup?['smart','mention'].includes(policy.mode):policy.reason==='allowed';
+    if(!allowed){
+      diagnose(e,'policy','skipped',{policy:policy.reason==='allowed'?{...policy,reason:'mode_changed'}:policy});
+      throw Object.assign(Error('群回复策略已变化'),{code:'GROUP_POLICY_CHANGED'});
+    }
+  }
   async function guard(s,e){
+    await s.checkOrigin?.();
+    verifyGroupMode(e);
     await host.guard(s);
     const {runtime}=await rpc('state');
     await checkMemory(s,e);
     host.checkScope(s);
-    const current=inbound.identify(e,runtime,config(),true);
+    verifyGroupMode(e);
+    const current=inbound.identify(e.restoredGroup?{...e,qqTrigger:'at'}:e,runtime,config(),true);
     if(!current || current.isOwner!==e.isOwner || host.snapshot().epoch!==s.epoch || Date.now()>s.expires) throw Error('会话已失效');
   }
   function issue(e){return {...host.pin(e),senderId:e.senderId,messageId:e.messageId,memoryVersion:memoryVersion(e)};}
   function restore(record,groupId){
     const senderId=groupId?record.requesterId:record.senderId;
     const event={roomType:groupId?'group':'private',roomKey:groupId?'group:'+groupId:'private:'+senderId,groupId,
-      selfId:record.selfId,senderId,isOwner:groupId?record.requesterIsOwner:true,at:true,messageId:record.sourceMessageId||'followup',proactive:!groupId};
+      selfId:record.selfId,senderId,isOwner:groupId?record.requesterIsOwner:true,at:true,messageId:record.sourceMessageId||'followup',proactive:!groupId,...(groupId?{restoredGroup:true}:{})};
     const scope={...issue(event),...record.proof};
     if((!scope.runId&&!record.proof.inbound) || scope.bindingId!==record.bindingId || scope.botId!==record.botId || scope.lane.botId!==scope.botId ||
       scope.lane.routeKey!==(groupId?'qq:group:'+groupId:'qq:dm:'+senderId)) throw Error('来源凭据已失效');
@@ -462,9 +474,9 @@ async function startBridge(cindy){
     progressInFlight.set(key,pending);
     try{await pending;}finally{progressInFlight.delete(key);}
   }
-  async function ticketProgress(t){
+  async function ticketProgress(t,checkOrigin){
     const {scope,event}=await verifySource(t);
-    return workProgress(scope,event,'work-approved',t.proof.inbound?'我已记下这条请求，先交给伙伴处理'+(t.authority?'':'，主人已放行')+'。等有回执再告诉你。':
+    return workProgress({...scope,checkOrigin},event,'work-approved',t.proof.inbound?'我已记下这条请求，先交给伙伴处理'+(t.authority?'':'，主人已放行')+'。等有回执再告诉你。':
       (t.authority?'我先':'主人已经放行，我先')+(workLabels[t.workKind]||'核对原请求')+'，有结果再回这条');
   }
   async function beforeJobSubmit(ref,job,ticket){
@@ -902,7 +914,7 @@ async function startBridge(cindy){
       }
     }
     const proof={...s,lane:{botId:s.botId,routeKey:'qq:group:'+e.groupId}};
-    const ticket=await tickets.propose(e,proof,workLabels[kind],[e],kind,{...intent,kind,allowReply:e.replyToSelf===true});
+    const ticket=await tickets.propose(e,proof,workLabels[kind],[e],kind,{...intent,kind,allowReply:e.replyToSelf===true},()=>guard(s,e));
     if(!ticket)return false;
     await workProgress(s,e,'work-state',workStatus(ticket));
     return true;
@@ -1097,6 +1109,9 @@ async function startBridge(cindy){
         }
       }catch(err){
         if(s.signal?.aborted)return;
+        try{verifyGroupMode(e);}catch(policyError){
+          finish('denied',policyError.code);return;
+        }
         const status=err.code==='PERMISSION_DENIED'?'denied':err.code==='IM_OUTPUT_INVALID'?'invalid':
           err.code==='IM_SCOPE_EXPIRED'?'expired':'exhausted';
         finish(status,err.code||'UNCLASSIFIED');
@@ -1110,6 +1125,8 @@ async function startBridge(cindy){
     let {event:e}=turn,s=e.scope;
     let {kind}=turn;
     const {rows}=turn;
+    // Coalescing and semantic suggestions never grant a platform address.
+    for(const row of rows)verifyGroupMode(row);
     if(turn.coalesced){
       if(rows.some(hasDeliveryReceipt))return;
       if(rows.length>1)s.relatedSourceIds=rows.slice(1).map(row=>String(row.messageId));
@@ -1127,8 +1144,7 @@ async function startBridge(cindy){
       if(stored){await longNotice(e,s,'这条太长，已按原会话留档。需要阅读时请明确说要读取 '+stored.ref+'。如果里面有操作要求，请单独说明');return;}
     }
     if(turn.overCapacity||rows.some(inbound.incomplete))return requestCompleteInput(e,s);
-    const mentionOnly=e.groupId&&c.groupPolicies[e.groupId]?.mode==='mention'&&!e.directed;
-    if(kind==='smart'&&!mentionOnly&&!workOffers(e,s,room).length){
+    if(kind==='smart'&&!workOffers(e,s,room).length){
       const pending=recoveries.has(e.roomKey);
       if(pending||inChimeCooldown(e,s,c)){
         diagnose(e,'turn','silent');decisionLog(e,'cooldown',pending?'已有回复正在补读，本轮不插话':'插话冷却，保留群聊上下文','skip');
@@ -1141,14 +1157,14 @@ async function startBridge(cindy){
     const linkPreviews=turn.media?.links;
     await guard(s,e);
     const [merged,intent]=await Promise.all([
-      (evaluate||c.emotionDecisionModel)&&!mentionOnly&&!turn.media?.decision?turnDecision(turn,room,c):null,
+      (evaluate||c.emotionDecisionModel)&&!turn.media?.decision?turnDecision(turn,room,c):null,
       semanticTurn(turn,room,c)
     ]);
-    if(e.groupId&&!e.directed&&(!e.mentionIds?.length||e.mentionIds.includes(e.selfId))&&
+    await guard(s,e);
+    if(e.groupId&&c.groupPolicies[e.groupId]?.mode==='smart'&&!e.directed&&(!e.mentionIds?.length||e.mentionIds.includes(e.selfId))&&
       (intent.address==='direct'||!!intent.offer||intent.work==='clarify')){
       e.directed=true;kind=turn.kind='mention';
     }
-    if(mentionOnly&&!e.directed){social.remember(room,rows,Date.now());return;}
     if(await routeWork(e,s,room,intent))return;
     if(intent.image==='previous_own'&&e.directed&&!turn.media&&!e.replyToId)
       turn.media=await context.prepare({...turn,intent},c,rpc);
@@ -1338,7 +1354,7 @@ async function startBridge(cindy){
     if(reply.feedback && !intent.work && !e.formatContinuation && e.directed && !e.forwardText && !e.quote?.text && c.groupPolicies[e.groupId]?.feedbackEnabled!==false){
       const hint=merged?.advice.tool;
       const kind=(hint?.confidence??result?.confidence)>=.85&&Object.hasOwn(workLabels,result.workKind)?result.workKind:undefined;
-      const ticket=await tickets.propose(e,s,reply.feedback,turn.coalesced?rows:[e],kind);
+      const ticket=await tickets.propose(e,s,reply.feedback,turn.coalesced?rows:[e],kind,undefined,()=>guard(s,e));
       workApplied=!!ticket&&!!kind;
       if(ticket?.authority&&ticket.status!=='pending_review'){merged?.report('tool',workApplied);return;}
       if(ticket?.progressRequired)reply={parts:[{text:'我先记下这件事，等主人放行后再'+workLabels[ticket.workKind]}]};
@@ -1418,20 +1434,29 @@ async function startBridge(cindy){
       await boot();
 
       for(let i=0;i<8;i++){
-        const events=await rpc('inbox',{limit:16});if(!events.length) break;
+        const incoming=await rpc('inbox',{limit:16,withHistory:true});
+        const events=Array.isArray(incoming)?incoming:incoming.events;
+        const passive=incoming.history??[];
+        if(!events.length&&!passive.length)break;
         const {runtime}=await rpc('state');
-        const historySources=[];
+        const historySources=passive.flatMap(row=>{
+          try{
+            const scope=lifeScope(row.roomKey);
+            if(scope.selfId!==row.selfId||scope.selfId!==runtime.selfId)return [];
+            return [{...scope,messageId:row.messageId,senderId:row.senderId,at:row.at}];
+          }catch{return [];}
+        });
         for(const raw of events){
           try{
             if(raw.ingressAt<(resetCutoffs.get(raw.selfId+'/'+raw.roomKey)??0))continue;
-            if(raw.groupId&&!raw.at&&config().forwardLongReport!==false){
+            if(raw.groupId&&config().groupPolicies[raw.groupId]?.mode==='smart'&&!raw.at&&config().forwardLongReport!==false){
               const pin=issue(raw),probe={...raw,isOwner:config().ownerUins.includes(raw.senderId)};
               if(pendingFormat(probe,pin,ledger.social[social.key(probe,pin)]))raw.formatContinuation=true;
             }
             const e=inbound.identify(raw,runtime,config(),true);
             if(e){
               const row={...e,scope:issue(e),traceId:crypto.randomUUID()};
-              diagnose(row,'received','ok',{elapsed:Math.max(0,row.received-row.timestamp)});
+              diagnose(row,'received','ok',{elapsed:Math.max(0,row.received-row.timestamp),policy:row.admission});
               if(row.groupId&&!row.simulated)historySources.push({...companion.scopeOf(row),messageId:row.messageId,senderId:row.senderId,at:row.timestamp});
               if(!pausePeer(row))inbox.push(row);
             }

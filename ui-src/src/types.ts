@@ -373,6 +373,7 @@ export interface TraceItem {
   route?: {purpose?:string;actual?:{model?:string|null;providerId?:string|null}};
   turn?: string;
   status?: string;
+  policy?: {mode:GroupPolicyMode;source:'at'|'reply'|'none';reason:string};
   decisionEvidence?: {purpose:string;verdict:string|null;adopted:'used'|'blocked'|'fallback';
     source:'decision'|'fallback';mode:string;result:string;receipt?:{model:string|null;providerId:string|null}};
   elapsed?: number;

@@ -42,9 +42,9 @@ export function formatModelName(route?: ModelRoute | null, fallback = '跟随默
 
 export const GROUP_MODE_META: Record<GroupPolicyMode, { label: string; desc: string; dot: string; tone: 'blue' | 'violet' | 'amber' | 'neutral' }> = {
   ignore: { label: '忽略', desc: '完全静默，不记录也不回复', dot: '#a1a1aa', tone: 'neutral' },
-  observe: { label: '旁听', desc: '记录本群公开语境与表情，不主动说话', dot: '#d97706', tone: 'amber' },
-  mention: { label: '仅 @', desc: '被 @ 或引用时回应，平时安静潜水', dot: '#7c5cff', tone: 'violet' },
-  smart: { label: '智能', desc: '看懂群氛围自然接梗，不合适就沉默', dot: '#007aff', tone: 'blue' },
+  observe: { label: '旁听', desc: '只记录本群已授权的语境与表情，不自动回复', dot: '#d97706', tone: 'amber' },
+  mention: { label: '仅 @', desc: '只回应 QQ 真实 @ 本号或直接引用本号消息', dot: '#7c5cff', tone: 'violet' },
+  smart: { label: '智能', desc: '按群语境判断是否接话，遵守冷却时间', dot: '#007aff', tone: 'blue' },
 };
 
 export const VISIBILITY_META: Record<VisibilityScope, { label: string; tone: 'neutral' | 'blue' | 'green' | 'amber' }> = {

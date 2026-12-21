@@ -1725,14 +1725,17 @@ test('原生 WebSocket OneBot 联调覆盖 Token、策略、引用、合并转�
   mock.event(dm(19));
   mock.event(dm(18));
   const events = [];
-  await until(() => { events.push(...methods.inbox({})); return events.length === 6; });
+  await until(() => { events.push(...methods.inbox({})); return events.length === 5; });
+  assert.equal(events.find(event => event.messageId === '2').qqTrigger,'at');
   assert.equal(events.find(event => event.messageId === '2').text, '直接 & 问候');
   const quoted = events.find(event => event.messageId === '3');
   assert.equal(quoted.replyToSelf, true);
   assert.deepEqual(quoted.quote, {senderId: '42', senderName: '小汐', text: '被引用的正文', images: []});
   assert.match(quoted.forwardText, /转发者：转发正文/);
   assert.equal(events.find(event => event.messageId === '5').directed, false);
-  assert.equal(events.find(event => event.poke).isOwner, true);
+  assert.equal(events.some(event=>event.poke),false);
+  assert.equal(quoted.qqTrigger,'reply');
+  await assert.rejects(methods.send({groupId:'123',originMessageId:'1',text:'被群策略拦截'}),/当前群策略/);
   assert.equal(events.find(event => event.roomType === 'private').senderId, '18');
   const snapshot = await methods.state();
   assert.equal(snapshot.groups.find(group => group.groupId === '456').bufferedCount, 1);
@@ -2612,7 +2615,8 @@ test('合并转发消息只在历史和同会话引用保留展开正文，轨�
   assert.equal(byId('404').text, '看看失败\n[合并转发记录（展开失败）]');
 
   const groupInboundTraces = groupHistory.traces.filter(row => row.kind === 'inbound');
-  assert.ok(groupInboundTraces.length>=4);
+  assert.ok(groupInboundTraces.length>=3&&groupInboundTraces.length<=4);
+  assert.ok(groupInboundTraces.some(row=>row.meta?.deliveredToBrain===false));
   assert.ok(groupInboundTraces.every(row=>row.summary==='OneBot 收到消息'));
 
   const cachedReplyEvent = events.find(event => event.messageId === '405');
@@ -2909,4 +2913,40 @@ test('worker reset drops only the target ingress queue and rejects stale outboun
   await assert.rejects(methods.send({groupId:'123',text:'旧请求',ingressAt:before-1,ingressSelfId:'42'}),
     err=>err.rpcData?.code==='IM_LANE_RESET'&&err.rpcData?.notSent===true);
   assert.equal(mock.requests.filter(row=>row.action==='send_group_msg').length,0);
+});
+
+test('Worker accepts only authentic OneBot addressing and samples ignored admission evidence',async t=>{
+  const {worker}=fixture(t);
+  const methods=worker.methods;
+  const mock=await mockOneBot(t,({action,params})=>{
+    if(action==='get_msg')return {retcode:0,data:{message_id:params.message_id,user_id:42,group_id:params.message_id===72?456:123,
+      message_type:'group',message:'合成原消息'}};
+  });
+  methods.config({carrier:'external',wsUrl:mock.url,allowMemberAt:true,groupPolicies:{123:{mode:'mention'},456:{mode:'observe'}}});
+  await until(async()=> (await methods.state()).runtime.loggedIn);
+  const group=(message_id,message,group_id=123)=>mock.event({post_type:'message',message_type:'group',self_id:42,
+    group_id,message_id,user_id:17,message,sender:{nickname:'合成群友'}});
+  group(61,'我也遇到这个问题了');
+  group(62,[{type:'at',data:{qq:'all'}}]);
+  group(63,[{type:'at',data:{qq:'18'}}]);
+  group(64,[{type:'text',data:{text:'[CQ:at,qq=42] 这是普通文本'}}]);
+  group(65,'&#91;CQ:at,qq=42&#93;');
+  group(66,[{type:'reply',data:{id:'72'}}]);
+  group(67,[{type:'reply',data:{id:'73'}}]);
+  group(68,[{type:'at',data:{qq:'42'}}]);
+  group(69,[{type:'at',data:{qq:'42'}}],456);
+  await until(()=>methods['sessions/messages']({roomKey:'group:123'}).messages.length===8&&
+    methods['sessions/messages']({roomKey:'group:456'}).messages.length===1);
+  const bundle=methods.inbox({limit:16,withHistory:true});
+  assert.deepEqual(bundle.events.map(row=>[row.messageId,row.qqTrigger]).sort(),[['67','reply'],['68','at']]);
+  assert.deepEqual(bundle.history.map(row=>row.messageId).sort(),['61','62','63','64','65','66','69']);
+  methods['group_history/observe']({sources:bundle.history.map(row=>({...row,bindingId:'test-binding',botId:'test-bot'}))});
+  const scope={selfId:'42',bindingId:'test-binding',botId:'test-bot',roomKey:'group:456'};
+  assert.equal(methods['group_history/read']({scope,query:{op:'search',period:'today'}}).items.length,1);
+  await assert.rejects(methods.send({groupId:'123',originMessageId:'66',text:'被拦截'}),/当前群策略/);
+  assert.equal((await methods.send({groupId:'123',originMessageId:'67',replyToMessageId:'67',text:'在回环中答复'})).ok,true);
+  const rows=methods['diagnostics/list']({scopes:['runtime'],limit:50}).items.filter(row=>row.stage==='policy');
+  assert.equal(rows.filter(row=>row.policy.reason==='requires_platform_address').length,1);
+  assert.ok(rows.some(row=>row.policy.mode==='observe'&&row.policy.source==='at'&&row.policy.reason==='observe_only'));
+  assert.doesNotMatch(JSON.stringify(rows),/遇到这个问题|合成群友|合成原消息/u);
 });

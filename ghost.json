@@ -5,8 +5,8 @@
   "name": "QQ 伙伴通道",
   "description": "把 QQ 私聊和群聊接入 Cindy 伙伴，管理回复范围、群内记忆和待确认事项。",
   "whenToUse": "在配对的伙伴主对话按群、成员、日期、关键词查 QQ 群原话、上下文、PR 意见和反馈。也可管理 QQ 伙伴偏好、日记和已获准工单。",
-  "version": "1.0.17-dev",
-  "releaseNotes": "重置会话时解除旧请求等待，清理目标会话的排队和延迟回复，保留历史与防重记录。",
+  "version": "1.0.18-dev",
+  "releaseNotes": "仅 @ 群只回应 QQ 真实点名或直接引用本号的消息，旁听群只记录。更新公告默认显示最近三版。",
   "kind": "chip",
   "entry": "main.js",
   "mainView": {

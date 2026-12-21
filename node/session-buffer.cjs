@@ -218,6 +218,8 @@ class SessionBuffer {
         images: Array.isArray(quote.images) ? quote.images.slice(0, 8) : [], ...compactMedia(quote)}} : {}),
       ...(replyToId ? {replyToId} : {}),
       ...(event.at===true&&!simulated?{at:true}:{}),
+      ...(!simulated&&['at','reply'].includes(event.qqTrigger)?{qqTrigger:event.qqTrigger}:{}),
+      ...(!simulated&&event.qqTrigger==='reply'&&event.replyToSelf===true?{replyToSelf:true}:{}),
       ...(event.mentionIds?.length?{mentionIds:event.mentionIds.filter(qqId).slice(0,8)}:{}),
       ...(event.memberLabels?.role?{memberRole:event.memberLabels.role}:{}),
       ...(event.hasAttachment===true?{hasAttachment:true}:{}),

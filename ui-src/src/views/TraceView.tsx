@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { AppSnapshot, TraceItem } from '../types';
 import { rpc } from '../lib/bridge';
-import { formatClockTime } from '../lib/format';
+import { formatClockTime, GROUP_MODE_META } from '../lib/format';
 import { MacButton, Pill, SectionTitle } from '../components/ui';
 import { Dropdown } from '../components/Dropdown';
 
@@ -13,8 +13,10 @@ const adviceLabels:Record<string,string>={skip:'不主动接话',neutral:'保持
   soon:'稍后跟进',tomorrow:'次日跟进',finish:'结束同一事项',repo:'仓库',file:'文件',image:'绘图',song:'音频',search:'公开搜索',other:'其他工具'};
 type Source = 'group' | 'private' | 'runtime';
 type Dashboard = {items:TraceItem[];incidents?:{reason:string;count:number;lastAt:number;turn:string}[];recovered?:number;failed?:number};
-const stageNames:Record<string,string>={received:'接收',queue:'排队',judgment:'判断',context:'构造上下文',generation:'生成',
+const stageNames:Record<string,string>={policy:'群策略',received:'接收',queue:'排队',judgment:'判断',context:'构造上下文',generation:'生成',
   ledger:'账本保存',reserve:'预留防重记录',submit:'提交正式回复',fetch:'读取正文',recovery:'补读',delivery:'回发',ack:'QQ 回执',turn:'本轮结果',runtime:'后台'};
+const policyReasons:Record<string,string>={allowed:'允许进入回复流程',observe_only:'旁听只记录',requires_platform_address:'缺少平台真实点名或直接引用',disabled:'本群已停用',member_disabled:'群成员回复未开启',mode_changed:'群策略已变化'};
+const policySources={at:'QQ @ 本号',reply:'直接引用本号',none:'无平台定向'};
 const clues:Record<string,string>={
   'judgment:error':'旧版判断调用失败，未记录具体原因',
   'judgment:timeout':'旧版判断超时',
@@ -30,6 +32,7 @@ const clues:Record<string,string>={
   IM_OUTPUT_MISSING:'宿主未给出输出编号。检查 Cindy 的运行结果。',
   IM_OUTPUT_INVALID:'输出身份、时间或格式校验未通过。',
   IM_SESSION_CHANGED:'原会话已变化，检查当前群绑定。',
+  GROUP_POLICY_CHANGED:'当前群模式不允许继续这轮回复。',
   IM_BINDING_CHANGED:'绑定已变化，检查 QQ 与伙伴的当前配对。',
   TIMEOUT:'该阶段超出等待期限。查看本轮各阶段及降级结果。',
   DELIVERY_UNKNOWN:'QQ 送达结果不明。先核对原 QQ 会话。',
@@ -110,6 +113,7 @@ export function TraceView({snap}: {snap:AppSnapshot}) {
             {row.groupId&&!groupId&&<span className="text-[var(--c-ink-2)] break-words">{snap.groups.find(group=>group.groupId===row.groupId)?.groupName||row.groupId}</span>}
             <span className="text-[var(--c-ink-2)] ml-auto tabular-nums">{formatClockTime(row.at??row.timestamp)}</span>
           </div>
+          {row.policy&&<p className="text-[12px] break-words">{GROUP_MODE_META[row.policy.mode].label} · {policySources[row.policy.source]} · {policyReasons[row.policy.reason]??'拦截'}</p>}
           {row.decisionEvidence&&<div className="text-[12px] break-words">
             <p>{decisionLabels[row.decisionEvidence.purpose]??row.decisionEvidence.purpose} · {row.decisionEvidence.verdict?
               adviceLabels[row.decisionEvidence.verdict]??(/^r[0-7]$/.test(row.decisionEvidence.verdict)?'选本轮消息 '+(Number(row.decisionEvidence.verdict[1])+1):row.decisionEvidence.verdict):'无可靠建议'}</p>

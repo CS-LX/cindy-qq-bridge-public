@@ -257,10 +257,15 @@ async function run() {
       assert.ok(await evaluate(`(() => {const r=${announcement}.getBoundingClientRect();
         return r.left>=0&&r.right<=innerWidth&&r.top>=0&&r.bottom<=innerHeight})()`));
       const currentButton=button(current);
+      assert.equal(await evaluate(announcement+".querySelectorAll('nav button[aria-pressed]').length"),3);
+      assert.equal(await evaluate(announcement+".querySelector('[hidden]')?.hidden"),true);
+      await click('展开历史版本');
       await click('1.0.7-dev');
       await until(()=>evaluate(announcement+".innerText.includes('独立源码快照未公开')"),'historical release');
       await click('1.0.10-dev');
       assert.ok(await evaluate('!!'+button('已读')));
+      await click('收起历史版本');
+      assert.equal(await evaluate(announcement+".querySelector('[hidden]')?.hidden"),true);
       await key('Escape');
       await until(()=>evaluate('!'+announcement+'.open'),'announcement closed with Escape');
       assert.ok(await evaluate("document.activeElement.innerText.includes('更新公告') && document.activeElement.innerText.includes('未读')"));

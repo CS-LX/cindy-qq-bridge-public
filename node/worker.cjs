@@ -1,6 +1,6 @@
 const os = require('node:os');
 const {workerData, parentPort} = require('node:worker_threads');
-const {addressedByName, continuation, incomplete, dependsOnIncomplete} = require('../lib/inbound.cjs');
+const {addressedByName, continuation, incomplete, dependsOnIncomplete,groupAdmission,platformTrigger} = require('../lib/inbound.cjs');
 const {bridgeDirectory, instanceRuntime} = require('./instance-runtime.cjs');
 const path = require('node:path');
 const {randomUUID} = require('node:crypto');
@@ -528,7 +528,7 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
   let connectionConfigured = false;
   let life;
   let closed = false, statePending = false;
-  const inbox = [], knownGroups = new Map(), seen = new Set(), simulatedIds = new Set(), recalled=new Set();
+  const inbox = [], historyCandidates = [], knownGroups = new Map(), seen = new Set(), simulatedIds = new Set(), recalled=new Set();
   const stickerJobs = new Set();
   const inboundLanes = new Map(), inboundResets = new Map(), inboundActive = new Set();
   const ingressKey = event=>event.selfId+'/'+event.roomKey;
@@ -830,7 +830,7 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
   }
 
   const pokeSources = new Map(), pokeCooldown = new Map();
-  function rememberInbound(event, deliver) {
+  function rememberInbound(event, deliver, sampled=false) {
     if (deliver && event.poke && event.groupId && !event.simulated && event.eventId) {
       if (pokeSources.size>=128) pokeSources.delete(pokeSources.keys().next().value);
       pokeSources.set(event.eventId, {groupId:event.groupId, senderId:event.senderId, selfId:event.selfId, until:Date.now()+60000});
@@ -838,6 +838,11 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
     if(recalled.has([event.selfId,event.roomKey,event.messageId].join('|')))return;
     const stored = sessions.recordInbound(event);
     const complete = !incomplete(event);
+    if(event.groupId&&!deliver&&!event.simulated){
+      const {selfId,roomKey,messageId,senderId,timestamp:at}=event;
+      if(historyCandidates.length>=128)historyCandidates.shift();
+      historyCandidates.push({selfId,roomKey,messageId,senderId,at});
+    }
     if (deliver && !event.simulated && complete) observe(stored);
     if (!event.simulated) lastReceivedAt = Date.now();
     if (complete && !event.simulated && event.groupId && !event.poke) {
@@ -852,16 +857,16 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
       recentMedia.set(event.groupId, [event, ...recent].slice(0, 8));
       if (recentMedia.size > 40) recentMedia.delete(recentMedia.keys().next().value);
     }
-    appendTrace({roomKey: event.roomKey, kind: 'inbound', stage: event.simulated ? 'sandbox_inject' : 'onebot_receive',
+    if(deliver||sampled||!event.groupId)appendTrace({roomKey: event.roomKey, kind: 'inbound', stage: event.simulated ? 'sandbox_inject' : 'onebot_receive',
       summary: 'OneBot 收到消息', simulated: event.simulated,
       meta: {eventId: event.eventId, messageId:event.messageId, directed: event.directed, deliveredToBrain:!!deliver, poke:!!event.poke}});
     if (deliver) {
       if (complete) enqueue(event);
       else {
-        const {key,eventId,messageId,selfId,senderId,senderName,groupId,groupName,roomKey,roomType,timestamp,ingressAt,isOwner,directed,at,replyToSelf,simulated} = event;
+        const {key,eventId,messageId,selfId,senderId,senderName,groupId,groupName,roomKey,roomType,timestamp,ingressAt,isOwner,directed,at,replyToSelf,replyToId,qqTrigger,simulated} = event;
         const addressedName=addressedByName(event.text,config.botName)?config.botName:undefined;
         enqueue({key,eventId,messageId,selfId,senderId,senderName,groupId,groupName,roomKey,roomType,timestamp,ingressAt,isOwner,
-          directed,at,replyToSelf,addressedName,simulated,text:'',textTruncated:true,...(event.longRef?{longRef:event.longRef}:{})});
+          directed,at,replyToSelf,replyToId,qqTrigger,addressedName,simulated,text:'',textTruncated:true,...(event.longRef?{longRef:event.longRef}:{})});
       }
     }
   }
@@ -1221,8 +1226,9 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
     client.runtime.receivedCount++;
     changed();
     if (event.groupId) rememberGroup(event.groupId, raw.group_name);
-    const addressed = () => !event.groupId || event.at || event.replyToSelf || event.poke && config.pokeAndMedia ||
-      addressedByName(event.text, config.botName);
+    if(event.at)event.qqTrigger='at';
+    const addressed = () => !event.groupId || platformTrigger(event)!=='none' ||
+      config.groupPolicies[event.groupId]?.mode==='smart'&&(event.poke && config.pokeAndMedia||addressedByName(event.text,config.botName));
     // Keep quote dependencies on the media chain. Ordinary group text can pass a slow download.
     const media = !incomplete(event) && segments.some(s => isImage(s) || ['record','video','file','forward'].includes(s.type));
     const fast = event.groupId && (incomplete(event)||!event.replyToId && !media);
@@ -1249,6 +1255,7 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
       if (staleIngress(event)||!client.isCurrent(socket)||client.runtime.selfId!==event.selfId) return;
       if (event.replyToId) {
         event.replyToSelf = quote?.senderId === event.selfId;
+        if(event.replyToSelf&&!event.at)event.qqTrigger='reply';
         if (quote?.textTruncated) {
           event.quote={textTruncated:true};
           if(continuation(event.text,config.botName))event.missingPrior=true;
@@ -1277,8 +1284,9 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
         if(!incomplete(event))collectStickers(event, segments, socket);
       } else if (!maySend({roomType: 'private', id: event.senderId})) return;
       if (event.poke && (!config.pokeAndMedia || event.groupId && config.groupPolicies[event.groupId]?.pokeAndMedia===false)) return;
-      const deliver = !event.groupId || (mode !== 'observe' &&
-        (event.directed ? event.isOwner || config.allowMemberAt : mode === 'smart'));
+      const admission=event.groupId?groupAdmission(event,config):null;
+      const deliver=!admission||admission.reason==='allowed';
+      const sampled=admission&&admission.reason!=='allowed'&&recordGroupPolicy(event,admission);
       if(deliver&&!incomplete(event)){
         for(const id of event.faces??[]){
           if(observedFaces.size>=48)observedFaces.delete(observedFaces.values().next().value);
@@ -1296,7 +1304,7 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
           text:boundedText,expires:Date.now()+300000});
         event.longRef=ref;
       }
-      rememberInbound(event, deliver && reserveInboxSlot(event));
+      rememberInbound(event, deliver && reserveInboxSlot(event),sampled);
     });
     const current=Promise.race([work,reset]);
     inboundLanes.set(lane, current);
@@ -1498,6 +1506,7 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
       if (stickerId) media.resolveStickerForSend(stickerId);
     }
     if (!simulated && (!maySend(room, input.guestPrivate) || !client.runtime.connected)) throw invalid('该会话未获准发送或 OneBot 尚未连接。');
+    if(!simulated)assertGroupReply(input,room);
     if (!simulated && ref != null && ref !== '' && !messageId(ref)) throw invalid('引用消息编号无效。');
     if (input.speechTransferId && !simulated && input.speechSelfId && input.speechSelfId !== selfId) {
       speechTransfers.delete(input.speechTransferId);
@@ -1542,6 +1551,7 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
         }
       }
       assertLiveIngress(input);
+      assertGroupReply(input,room);
       markDispatched();
       const observeLateAck = /^send_(?:group|private)_(?:forward_)?msg$/.test(action);
       return client.api(action, {...target, ...params}, timeout, socket, observeLateAck ? decision => {
@@ -1767,6 +1777,8 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
       if (!source || source.until<Date.now() || source.groupId!==input.groupId || source.selfId!==client.runtime.selfId ||
         !client.runtime.loggedIn || !client.runtime.connected || !config.pokeAndMedia || config.groupPolicies[source.groupId]?.pokeAndMedia===false ||
         !maySend(roomOf('group:'+source.groupId))) throw invalid('没有可回戳的原群事件');
+      assertGroupReply(input,roomOf('group:'+source.groupId));
+      if(config.groupPolicies[source.groupId]?.mode!=='smart')throw definite('该群不允许回戳。');
       pokeSources.delete(input.pokeEventId);
       if (Date.now()<(pokeCooldown.get(source.groupId)||0)) throw invalid('本群回戳冷却中');
       pokeCooldown.set(source.groupId,Date.now()+60000);
@@ -1808,6 +1820,7 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
       }
       if (input.quietSensitive && inQuietHours(Date.now(),config.life.quietStartHour,config.life.quietEndHour)) throw definite('已进入免打扰时段');
       assertLiveIngress(input);
+      assertGroupReply(input,room);
       await client.api('set_msg_emoji_like', {message_id: Number(id), emoji_id: emojiId, set}, 10_000, socket);
     }
     if (!room) throw invalid('请指定表情目标会话。');
@@ -1817,6 +1830,31 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
     return {ok: true, messageId: id, emojiId};
   }
 
+  const policySamples=new Map();
+  let sampleMinute=-1,sampleTotal=0;
+  function recordGroupPolicy(event,policy){
+    const minute=Math.floor(Date.now()/60000);
+    if(sampleMinute!==minute){sampleMinute=minute;sampleTotal=0;policySamples.clear();}
+    const key=JSON.stringify([event.roomKey,policy.mode,policy.source,policy.reason]);
+    if(sampleTotal>=8||policySamples.has(key))return false;
+    policySamples.set(key,true);sampleTotal++;
+    const group=config.groupPolicies[event.groupId];
+    const botId=group?.targetCompanionId||config.targetCompanionId;
+    const scope=group?.bindingId&&botId?
+      {selfId:event.selfId,bindingId:group.bindingId,botId,roomKey:event.roomKey}:'runtime';
+    try{turnDiagnostics.record({scope,turn:randomUUID(),stage:'policy',status:'skipped',policy});}catch{}
+    return true;
+  }
+  function assertGroupReply(input,room){
+    if(room?.roomType!=='group'||input.originMessageId===undefined)return;
+    const selfId=client.runtime.selfId;
+    const row=sessions.rooms.get(room.roomKey)?.messages.findLast(item=>item.id===input.originMessageId&&
+      item.direction==='in'&&item.selfId===selfId&&!item.simulated);
+    const mode=config.groupPolicies[room.id]?.mode;
+    if(mode==='smart')return;
+    if(mode==='mention'&&row&&groupAdmission({...row,groupId:room.id},config).reason==='allowed')return;
+    throw definite('当前群策略不允许回复这条原消息。');
+  }
   function assertLiveIngress(input){
     if(!Number.isSafeInteger(input.ingressAt))return;
     const {ingressSelfId:selfId,groupId,userId,ingressAt}=input;
@@ -1882,11 +1920,11 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
         ...(includeActivity === true ? {lastReceivedAt} : {}),
         pendingApprovalsCount: approvals.list().length, stickerStats: media.stats()};
     },
-    inbox({limit}) {
+    inbox({limit,withHistory}) {
       const rows = takeRows(inbox, limitOf(limit, 16, 16), 450 * 1024);
       inbox.splice(0, rows.length);
       if (rows.length && inbox.length) setImmediate(() => notify('inbox'));
-      return rows;
+      return withHistory===true?{events:rows,history:historyCandidates.splice(0,16)}:rows;
     },
     'inbox/reset_room':({selfId,roomKey,before})=>{
       const room=roomOf(roomKey);
@@ -1927,7 +1965,7 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
     'trace/list': input => ({traces: sessions.listTraces(input)}),
     'group_history/observe':input=>{
       if(Array.isArray(input.sources))sessions.markHistory(input.sources,client.runtime.selfId,roomKey=>
-        typeof roomKey==='string'&&roomKey.startsWith('group:')&&['mention','smart'].includes(config.groupPolicies[roomKey.slice(6)]?.mode));
+        typeof roomKey==='string'&&roomKey.startsWith('group:')&&['mention','smart','observe'].includes(config.groupPolicies[roomKey.slice(6)]?.mode));
       return {ok:true};
     },
     'group_history/read':input=>history.read(input),
@@ -2343,7 +2381,8 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
         if (request.params != null && !record(request.params)) throw invalid('JSON-RPC 参数应为对象。');
         let result = await methods[request.method](request.params || {});
         if (!notification) {
-          if (request.method === 'inbox') result = result.map(publicMediaRow);
+          if(request.method==='inbox')result=Array.isArray(result)?result.map(publicMediaRow):
+            {...result,events:result.events.map(publicMediaRow)};
           if (request.method === 'media/recent_refs') result = {messages: result.messages.map(publicMediaRow)};
           response({id, result});
         }
