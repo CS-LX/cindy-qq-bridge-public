@@ -4269,6 +4269,26 @@ test('a failed fast decision records one sanitized diagnosis without losing the 
   }
 });
 
+test('a slow ambient judgment never extends the deadline of another group',async()=>{
+  const policy={mode:'smart',smartChimeCooldownSec:0};
+  const data=await fixture(v3({groupPolicies:{1101:policy,1102:policy},smartChimeBatchWindowMs:100}),
+    {},{...mockRuntime,selfId:'1301'});
+  const judgments=()=>data.node('diagnostics/record').filter(row=>row.stage==='judgment');
+  for(const groupId of ['1101','1102']){
+    let finish;
+    data.models.push(()=>new Promise(resolve=>{finish=resolve;}));
+    data.inbound({groupId,roomKey:'group:'+groupId,senderId:'1401',text:'今天开新档'});
+    await data.notify('inbox');
+    await eventually(()=>data.timers.some(t=>t.time===data.now+100));
+    data.advance(100);
+    await eventually(()=>finish);
+    if(groupId==='1101')data.advance(4500);
+    finish({reply:false,index:0,confidence:1});
+    await eventually(()=>judgments().length===(groupId==='1101'?1:2));
+  }
+  assert.deepEqual(judgments().map(x=>x.budgetMs),[6000,6000]);
+});
+
 test('slow ambient judgment gets a bounded grace window without retries or permanent deadline changes',async()=>{
   const groupId='1101',roomKey='group:'+groupId;
   const data=await fixture(v3({groupPolicies:{[groupId]:{mode:'smart',smartChimeCooldownSec:0}},smartChimeBatchWindowMs:100}),

@@ -686,7 +686,9 @@ async function startBridge(cindy){
     void rpc('trace/append',{roomKey:e.roomKey,kind:'judge',stage,decision,summary,
       meta:{traceId:e.traceId,eventId:e.eventId,messageId:e.messageId,...meta}}).catch(()=>{});
   }
-  let activeJudges=0, slowAmbientUntil=0;
+  let activeJudges=0;
+  // A lane gets a new signal on reset. Its old delay must not follow it.
+  const ambientGrace=new WeakMap();
   function judgmentPrompt(turn,room,policy,links){
     const now=Date.now();
     const c=config(), publicPersona=inbound.redactGroupInput(context.persona(c)).slice(0,1600);
@@ -707,7 +709,9 @@ async function startBridge(cindy){
     }
     // A slow fast-model call should not cause a stream of dropped chimes.
     // Only ambient decisions can wait longer. Keep the short @ fallback.
-    const budget=ambient?(start<slowAmbientUntil?10000:6000):750;
+    const signal=event.scope?.signal, grace=ambientGrace.get(signal);
+    const extended=grace&&grace.bindingId===event.scope.bindingId&&grace.selfId===event.selfId&&start<grace.until;
+    const budget=ambient?(extended?10000:6000):750;
     const diagnostic={budgetMs:budget};
     let status='timeout';
     const result=await context.limited(async()=>{
@@ -728,7 +732,9 @@ async function startBridge(cindy){
     const hint={banter:'玩笑',request:'请求',support:'倾诉',ambient:'旁人对话',uncertain:'不确定'};
     const info=Object.hasOwn(hint,result?.reason)?hint[result.reason]:'';
     const elapsed=Date.now()-start;
-    if(ambient&&(status==='timeout'||(status==='ok'&&elapsed>=4000)))slowAmbientUntil=Date.now()+10*60000;
+    if(ambient&&signal&&!signal.aborted&&(status==='timeout'||(status==='ok'&&elapsed>=4000))){
+      ambientGrace.set(signal,{bindingId:event.scope.bindingId,selfId:event.selfId,until:Date.now()+10*60000});
+    }
     const detail=status==='ok'?(result.reply?'建议回应':'建议沉默')+info:({timeout:'判断超时',error:'判断失败',invalid:'判断缺字段'})[status];
     const degraded=turn.kind!=='smart'&&status!=='ok';
     decisionLog(event,'social_judgment',detail+(degraded?'，已按定向回复降级':'')+' · '+turn.rows.length+' 条消息 · '+elapsed+'ms',
