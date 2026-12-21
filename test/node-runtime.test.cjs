@@ -121,7 +121,7 @@ const BATCH2_METHODS = ['cycle/claim','cycle/finish','cycle/list','diary/read','
   'delivery/reserve','delivery/settle','delivery/dispatch','delivery/list'];
 const BATCH1_METHODS = ['emotion/reserve','emotion/apply','emotion/read','profile/patch','care/put','care/due','care/transition','route/record','route/list'];
 const LIFE_ORGANIZER_METHODS = ['care/list','life/organize','life/organized_read','life/organized_change','life/forget_impression','work/check_source','runtime/check','life/record_correction'];
-const QQ_CONVERSATION_METHODS = ['releases/open','releases/read','ticket_image/append','ticket_image/seal','ticket_image/check','ticket_image/preview','ticket_image/remove','ticket_image/dispatch','group_history/observe','group_history/read','diagnostics/record','diagnostics/list','qq/face_catalog','media/decoder_status','longtext/retain','longtext/save','longtext/read'];
+const QQ_CONVERSATION_METHODS = ['inbox/reset_room','releases/open','releases/read','ticket_image/append','ticket_image/seal','ticket_image/check','ticket_image/preview','ticket_image/remove','ticket_image/dispatch','group_history/observe','group_history/read','diagnostics/record','diagnostics/list','qq/face_catalog','media/decoder_status','longtext/retain','longtext/save','longtext/read'];
 const IM_METHODS = ['life.record_public_outcome', 'life/record_public_outcome', 'media/audio_chunk',
   'memory.correct', 'memory.forget', 'memory.timeline', 'memory/context', 'memory/correct', 'memory/forget',
   'memory/timeline', 'memory/upsert', 'onebot/set_token', 'onebot/token_status', 'stickers.set_visibility',
@@ -2886,4 +2886,27 @@ test('v4 remote image staging validates DNS, MIME, signature and byte budget bef
   const saved=await m['stickers/save']({url,caption:'网图'});assert.equal(saved.item.caption,'网图');
   await assert.rejects(m['media/stage']({url:'http://public.example/wrong'}),/类型/);
   await assert.rejects(new LinkPreview().fetchImage(url,4),/大小/);
+});
+
+test('worker reset drops only the target ingress queue and rejects stale outbound before OneBot',async t=>{
+  const {worker}=fixture(t),methods=worker.methods;
+  const mock=await mockOneBot(t);
+  methods.config({carrier:'external',wsUrl:mock.url,allowMemberAt:true,groupPolicies:{123:{mode:'mention'},456:{mode:'mention'}}});
+  await until(async()=> (await methods.state()).runtime.selfId==='42');
+  const time=Math.floor(Date.now()/1000);
+  const event=(message_id,group_id)=>mock.event({post_type:'message',message_type:'group',self_id:42,user_id:17,group_id,message_id,time,
+    message:[{type:'at',data:{qq:'42'}},{type:'text',data:{text:'合成群消息'}}],sender:{nickname:'测试成员'}});
+  event(741,123);
+  event(742,456);
+  await until(()=>methods['sessions/messages']({roomKey:'group:123'}).messages.length===1&&methods['sessions/messages']({roomKey:'group:456'}).messages.length===1);
+  await new Promise(resolve=>setTimeout(resolve,5));
+  const before=Date.now();
+  assert.throws(()=>methods['inbox/reset_room']({selfId:'99',roomKey:'group:123',before}));
+  assert.deepEqual(methods['inbox/reset_room']({selfId:'42',roomKey:'group:123',before}),{dropped:1});
+  event(743,123);
+  await until(()=>methods['sessions/messages']({roomKey:'group:123'}).messages.length===2);
+  assert.deepEqual(methods.inbox({limit:16}).map(row=>row.messageId).sort(),['742','743']);
+  await assert.rejects(methods.send({groupId:'123',text:'旧请求',ingressAt:before-1,ingressSelfId:'42'}),
+    err=>err.rpcData?.code==='IM_LANE_RESET'&&err.rpcData?.notSent===true);
+  assert.equal(mock.requests.filter(row=>row.action==='send_group_msg').length,0);
 });

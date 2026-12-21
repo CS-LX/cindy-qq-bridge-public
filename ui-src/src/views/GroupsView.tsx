@@ -172,7 +172,7 @@ export function GroupsView({
       } else if (kind === 'reset') {
         await rpc('native.reset_lane', { botId: lane.botId, routeKey: lane.routeKey });
         await onRefresh();
-        onToast('已重置该群对话上下文');
+        onToast('已重置该群对话，旧排队和等待已清理');
       } else {
         await rpc('native.archive_lane', { botId: lane.botId, routeKey: lane.routeKey });
         await onRefresh();

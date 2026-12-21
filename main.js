@@ -69,7 +69,7 @@ async function startBridge(cindy){
       catch(e){console.warn('QQ 状态暂不可用',e.code);}
     },250);
   }
-  const host=native.createHost({tasks:cindy.tasks,config,changed});
+  const host=native.createHost({tasks:cindy.tasks,config,changed,onReset:retireLane});
   const stats=inbound.metrics(),lastSmart=new Map();
   function memoryVersion(event){
     return event.groupId ? memoryVersions.public+'/'+(memoryVersions.groups.get(event.groupId)||0) : String(memoryVersions.private);
@@ -147,6 +147,7 @@ async function startBridge(cindy){
     await host.guard(s);
     const {runtime}=await rpc('state');
     await checkMemory(s,e);
+    host.checkScope(s);
     const current=inbound.identify(e,runtime,config(),true);
     if(!current || current.isOwner!==e.isOwner || host.snapshot().epoch!==s.epoch || Date.now()>s.expires) throw Error('会话已失效');
   }
@@ -838,6 +839,7 @@ async function startBridge(cindy){
       const scope={...s,outputId:'work-offer:'+e.messageId};
       const text=intent.kind==='search'?'要不要我帮你找一下「'+brief+'」的公开资料？':'要不要我帮你画「'+brief+'」？';
       const receipts=await send(scope,e,{parts:[{text}]});
+      host.checkScope(s);
       const messageIds=receipts.flatMap(row=>row.messageIds??[]).map(String);
       if(messageIds.length===1){
         const at=Date.now();
@@ -966,7 +968,19 @@ async function startBridge(cindy){
       return ()=>{ledger.nativeAttempts=previous;};
     });
   }
-  const recoveries=new Map();
+  const recoveries=new Map(),resetCutoffs=new Map();
+  function retireLane(lane,signal,before){
+    const roomKey=lane.routeKey.replace(/^qq:(group|dm):/u,(_,kind)=>(kind==='dm'?'private':'group')+':');
+    const selfId=account;
+    if(!selfId||!/^(?:group|private):\d+$/u.test(roomKey))return;
+    const key=selfId+'/'+roomKey;
+    resetCutoffs.set(key,Math.max(before,resetCutoffs.get(key)??0));
+    if(signal)inbox.discard(signal);
+    if(recoveries.get(roomKey)?.signal===signal)recoveries.delete(roomKey);
+    lastSmart.delete(roomKey);
+    for(const [id,row] of instructions)if(row.s.signal===signal)instructions.delete(id);
+    return rpc('inbox/reset_room',{selfId,roomKey,before},2500);
+  }
   function scheduleRecovery({s,e,timing,choices,data,allowForward,c}){
     if(recoveries.has(e.roomKey)||recoveries.size>=2){
       diagnose(e,'recovery','busy',{reason:'RECOVERY_LIMIT'});return false;
@@ -977,13 +991,14 @@ async function startBridge(cindy){
       if(config()!==c||!ledger.nativeAttempts?.[attemptKey(e)]||
         outbound.hasInboundReceipt(ledger.deliveries,e,s))throw Object.assign(Error('原回复条件已变化'),{code:'IM_SCOPE_EXPIRED'});
     };
+    const recovery={signal:s.signal};
     const pending=(async()=>{
       diagnose(e,'recovery','pending');
       let raw;
       const finish=(status,reason)=>diagnose(e,'recovery',status,{reason,elapsed:Date.now()-queuedAt,
         attempts:timing.recoveryAttempts??0});
       try{
-        raw=await host.recoverPending(s,timing,checkOrigin);
+        raw=await inbound.untilReset(s.signal,()=>host.recoverPending(s,timing,checkOrigin));
         await checkOrigin();
         s.recoverySeal=timing.receipt;
         const faces=data.nativeFaces?.ordinary??[], superFaces=data.nativeFaces?.superFaces??[];
@@ -1002,6 +1017,7 @@ async function startBridge(cindy){
         diagnose(e,'delivery','pending');
         try{
           const receipts=await send(s,e,reply);
+          host.checkScope(s);
           diagnose(e,'ack',receipts.length&&receipts.every(row=>row.ok===true&&row.partsSent||row.state==='accepted')?'accepted':'unverified',
             {elapsed:Date.now()-started});
           confirmQQ(e,s,reply,receipts);await save();
@@ -1011,12 +1027,14 @@ async function startBridge(cindy){
             elapsed:Date.now()-started});
         }
       }catch(err){
+        if(s.signal?.aborted)return;
         const status=err.code==='PERMISSION_DENIED'?'denied':err.code==='IM_OUTPUT_INVALID'?'invalid':
           err.code==='IM_SCOPE_EXPIRED'?'expired':'exhausted';
         finish(status,err.code||'UNCLASSIFIED');
       }
-    })().finally(()=>recoveries.delete(e.roomKey));
-    recoveries.set(e.roomKey,pending);
+    })().finally(()=>{if(recoveries.get(e.roomKey)===recovery)recoveries.delete(e.roomKey);});
+    void pending;
+    recoveries.set(e.roomKey,recovery);
     return true;
   }
   async function handle(turn){
@@ -1098,7 +1116,11 @@ async function startBridge(cindy){
       if(care.close) life.cancel(e,s);
       try{
         await companion.update({rpc,scene,room,result:selected,previous,traceId:e.traceId,
-          reservation:merged?.reservation,assertCurrent:merged?.assertCurrent,intent});
+          reservation:merged?.reservation,assertCurrent:async()=>{
+            host.checkScope(s);
+            await merged?.assertCurrent();
+            host.checkScope(s);
+          },intent});
         merged?.report('emotion',!!merged.advice.emotion);
         merged?.report('care',!!(care.close||care.next)||merged.advice.care?.choice==='default');
       }catch{if(!e.groupId) delete room.care;decisionLog(e,'emotion','情绪记录暂不可用','error');}
@@ -1171,6 +1193,7 @@ async function startBridge(cindy){
     let raw;
     try{raw=await host.ask(s,e,input,timing,()=>activeReaders.set(s.taskId,{e,s}));}
     catch(err){
+      if(s.signal?.aborted)return;
       if(!s.runId)diagnose(e,'submit','error',failureEvidence(err));
       timing.errorCode=/^[A-Z_]{3,60}$/u.test(err.code)?err.code:'UNCLASSIFIED';
       if(err.code==='IM_OUTPUT_UNAVAILABLE'&&timing.deferOutput&&s.outputId&&Number.isFinite(timing.receipt?.completedAt)){
@@ -1255,6 +1278,7 @@ async function startBridge(cindy){
     let receipts;
     try{receipts=await send(s,e,reply);}
     catch(err){
+      if(s.signal?.aborted)return;
       diagnose(e,'ack',err.notSent===true?'not_sent':'unknown',{elapsed:Date.now()-timing.deliveryStarted,
         reason:err.notSent===true?'NOT_SENT':'DELIVERY_UNKNOWN'});
       if(archive){
@@ -1264,25 +1288,31 @@ async function startBridge(cindy){
       }
       throw err;
     }
+    host.checkScope(s);
     diagnose(e,'ack',receipts.length&&receipts.every(row=>row.ok===true&&row.partsSent||row.state==='accepted')?'accepted':'unverified',
       {elapsed:Date.now()-timing.deliveryStarted});
     if(archive)await saveLong(e,archive.ref,archive.text,'delivered');
+    host.checkScope(s);
     confirmQQ(e,s,reply,receipts);
     if(c.life.enabled)organizer.queue();
     await rememberOffer(e,s,room,reply,receipts);
+    host.checkScope(s);
     timing.end=Date.now();evolution.sent(room,e,Date.now());social.sent(room,reply.parts,Date.now(),e.selfId);await save();
     await note(e,timing.recovered?'已按本轮回执找回，QQ 已接受':'QQ 已接受回复');stats.add(kind,timing);if(reply.voice) stats.add('voice',timing);
     if(e.groupId) lastSmart.set(e.roomKey,Date.now());changed();
     }catch(err){
+      if(s.signal?.aborted)return;
       timing.errorCode||=err.code||'UNCLASSIFIED';
       if(!timing.fetched&&timing.receipt?.status==='completed')diagnose(e,'fetch',timing.errorCode==='PERMISSION_DENIED'?'denied':
         timing.errorCode==='IM_OUTPUT_INVALID'?'invalid':'missing',{reason:timing.errorCode,elapsed:Date.now()-timing.ready,attempts:timing.readAttempts});
       throw err;
     }finally{
       if(activeReaders.get(s.taskId)?.s===s)activeReaders.delete(s.taskId);
-      traceTiming(e,timing,timing.end?'ok':chatStatus==='error'?'error':'partial');
-      observeRoute({purpose:e.groupId?'group':'canonical',traceId:e.traceId,scope:companion.scopeOf(e),started,
-        requested:timing.requested,runId:s.runId,receipt:timing.receipt,timing,status:chatStatus,event:s.runId?e:undefined});
+      if(!s.signal?.aborted){
+        traceTiming(e,timing,timing.end?'ok':chatStatus==='error'?'error':'partial');
+        observeRoute({purpose:e.groupId?'group':'canonical',traceId:e.traceId,scope:companion.scopeOf(e),started,
+          requested:timing.requested,runId:s.runId,receipt:timing.receipt,timing,status:chatStatus,event:s.runId?e:undefined});
+      }
     }
   }
   const inbox=inbound.createInbox({handle,trace,config,hasReceipt:hasDeliveryReceipt,prepare:prepareMedia,needsMedia:context.needsMedia});
@@ -1316,6 +1346,7 @@ async function startBridge(cindy){
         const historySources=[];
         for(const raw of events){
           try{
+            if(raw.ingressAt<(resetCutoffs.get(raw.selfId+'/'+raw.roomKey)??0))continue;
             if(raw.groupId&&!raw.at&&config().forwardLongReport!==false){
               const pin=issue(raw),probe={...raw,isOwner:config().ownerUins.includes(raw.senderId)};
               if(pendingFormat(probe,pin,ledger.social[social.key(probe,pin)]))raw.formatContinuation=true;
@@ -1893,7 +1924,10 @@ async function startBridge(cindy){
     if(msg.type==='im-bindings-changed'){
       host.invalidate();if(initialized){organizer.queue();void refresh().catch(log);}
     }
-    if(msg.type==='companions-changed'||msg.type==='tasks-changed') host.wake();
+    if(msg.type==='companions-changed'||msg.type==='tasks-changed'){
+      host.wake();
+      void host.probeActive()?.catch(log);
+    }
     if(msg.type==='event' && msg.name==='node-notification'){
       if(msg.method==='inbox') void drain().catch(log);
       if(msg.method==='state'){
@@ -1905,7 +1939,10 @@ async function startBridge(cindy){
       host.invalidate();ready=null;
     }
   });
-  setInterval(()=>void drain().catch(log),4000);
+  setInterval(()=>{
+    void drain().catch(log);
+    void host.probeActive()?.catch(log);
+  },4000);
   setInterval(()=>{if(ready&&initialized) void vision.tick().catch(log);},10000);
   setInterval(()=>{if(ready && initialized){void refresh().catch(log);retryMemoryResets();void life.heartbeat().catch(log);void organizer.tick();void maintenance.tick().catch(log);
       if(config().life.explore?.enabled&&integration.search&&integration.scheduledIdentity){

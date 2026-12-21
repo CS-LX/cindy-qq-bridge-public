@@ -181,6 +181,11 @@ async function fixture(kv = v3(), initialRooms = {}, runtime = mockRuntime, init
         (params.semantic?(!row.replyToId||row.quote?.senderId===params.scope.selfId&&data.stored.some(reply=>reply.direction==='out'&&reply.id===row.replyToId)):row.at))};
       case 'runtime': return {ok: true, message: params.op + ' ok', runtime, qr: {}};
       case 'inbox': return data.inbox.splice(0, params.limit);
+      case 'inbox/reset_room': {
+        const old=data.inbox.length;
+        data.inbox=data.inbox.filter(row=>row.selfId!==params.selfId||row.roomKey!==params.roomKey||!(row.ingressAt<params.before));
+        return {dropped:old-data.inbox.length};
+      }
       case 'runtime_meta/get': return {rooms: data.rooms};
       case 'runtime_meta/save':
         await data.beforeSaveRooms?.(params.rooms);
@@ -4659,4 +4664,73 @@ test('semantic declines and quoted instructions do not create a work ticket from
   await eventually(()=>data.node('send')[0]);
   assert.equal(data.persisted.tickets.length,0);
   assert.equal(data.host('targets.send').length,0);
+});
+
+test('reset frees a group with a hung run, drops its queue and keeps another group independent',async()=>{
+  const {data,a,b,enter}=await nativeMemoryFixture();
+  const old=await enter('旧轮一直等待',a);
+  const read=data.cindy.tasks.getRun;
+  let resolveOld,reads=0;
+  data.cindy.tasks.getRun=({runId,...rest})=>runId==='run-'+old.number?
+    (reads++,new Promise(resolve=>{resolveOld=resolve;})):read({runId,...rest});
+  data.cindy.tasks.cancel=async args=>{data.hostCalls.push(['tasks.cancel',clone(args)]);return new Promise(()=>{});};
+  data.advance(600);
+  await eventually(()=>reads>0);
+  data.inbound({at:true,groupId:a,roomKey:'group:'+a,senderId:'1401',text:'旧队列'});
+  await data.notify('inbox');
+  const other=await enter('隔壁群保留',b);
+  await data.value('native.reset_lane',{botId:'local-bot',routeKey:'qq:group:'+a});
+  const fresh=await enter('重置后立即处理',a);
+  assert.equal(data.host('tasks.send').length,3);
+  assert.deepEqual(data.host('tasks.cancel'),[{runId:'run-'+old.number,lane:{botId:'local-bot',routeKey:'qq:group:'+a}}]);
+  assert.equal(data.node('inbox/reset_room').at(-1).roomKey,'group:'+a);
+  resolveOld({run:{runId:'run-'+old.number,taskId:old.turn.taskId,status:'completed',outputMessageId:'old'}});
+  data.finish('run-'+fresh.number,'{"bubbles":["新轮"]}');
+  data.finish('run-'+other.number,'{"bubbles":["另一群"]}');
+  await eventually(()=>data.node('send').length===2);
+  assert.deepEqual(data.node('send').map(row=>row.replyToMessageId).sort(),[fresh.event.messageId,other.event.messageId].sort());
+  assert.ok(Object.keys(data.persisted.nativeAttempts).some(key=>key.includes(old.event.messageId)));
+});
+
+test('two rapid resets cancel each previous generation without waiting for the pending submission',async()=>{
+  const {data,a,enter}=await nativeMemoryFixture();
+  const initial=await enter('先建立通道',a);
+  data.finish('run-'+initial.number,'NO_REPLY');
+  await eventually(()=>data.traces.some(row=>row.message==='主动沉默'));
+  const submit=data.cindy.tasks.send;
+  let late;
+  data.cindy.tasks.send=args=>{
+    if(args.text.includes('迟到受理'))return new Promise(resolve=>{late=()=>resolve({runId:'old-late-run',taskId:args.taskId});});
+    return submit(args);
+  };
+  const cancelled=[];
+  data.cindy.tasks.cancel=async args=>cancelled.push(args.runId);
+  data.inbound({at:true,groupId:a,roomKey:'group:'+a,senderId:'1401',text:'迟到受理'});
+  await data.notify('inbox');
+  await eventually(()=>late);
+  const reset=()=>data.value('native.reset_lane',{botId:'local-bot',routeKey:'qq:group:'+a});
+  await Promise.all([reset(),reset()]);
+  const fresh=await enter('连续重置后新轮',a);
+  late();
+  await eventually(()=>cancelled.length===1);
+  assert.deepEqual(cancelled,['old-late-run']);
+  data.finish('run-'+fresh.number,'{"bubbles":["新一轮"]}');
+  await eventually(()=>data.node('send').length===1);
+  assert.equal(data.node('send')[0].replyToMessageId,fresh.event.messageId);
+});
+
+test('host-side reset at the same session id is detected from the lane revision',async()=>{
+  const {data,a,enter}=await nativeMemoryFixture();
+  const old=await enter('宿主重置前',a);
+  const route='qq:group:'+a;
+  const lane=data.lanes.get(route);
+  data.lanes.set(route,{...lane,revision:lane.revision+1});
+  data.notifyHost('tasks-changed');
+  await eventually(()=>data.node('inbox/reset_room').length===1);
+  const fresh=await enter('从新上下文接话',a);
+  assert.equal(fresh.turn.taskId,old.turn.taskId);
+  data.finish('run-'+old.number,'{"bubbles":["迟到旧输出"]}');
+  data.finish('run-'+fresh.number,'{"bubbles":["宿主重置后"]}');
+  await eventually(()=>data.node('send').length===1);
+  assert.equal(data.node('send')[0].replyToMessageId,fresh.event.messageId);
 });

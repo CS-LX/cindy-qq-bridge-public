@@ -530,7 +530,9 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
   let closed = false, statePending = false;
   const inbox = [], knownGroups = new Map(), seen = new Set(), simulatedIds = new Set(), recalled=new Set();
   const stickerJobs = new Set();
-  const inboundLanes = new Map();
+  const inboundLanes = new Map(), inboundResets = new Map(), inboundActive = new Set();
+  const ingressKey = event=>event.selfId+'/'+event.roomKey;
+  const staleIngress = event=>event.ingressAt<(inboundResets.get(ingressKey(event))??0);
   const decoding = new Map();
   const audio = new InboundAudio();
   let voiceJobs = 0;
@@ -856,9 +858,9 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
     if (deliver) {
       if (complete) enqueue(event);
       else {
-        const {key,eventId,messageId,selfId,senderId,senderName,groupId,groupName,roomKey,roomType,timestamp,isOwner,directed,at,replyToSelf,simulated} = event;
+        const {key,eventId,messageId,selfId,senderId,senderName,groupId,groupName,roomKey,roomType,timestamp,ingressAt,isOwner,directed,at,replyToSelf,simulated} = event;
         const addressedName=addressedByName(event.text,config.botName)?config.botName:undefined;
-        enqueue({key,eventId,messageId,selfId,senderId,senderName,groupId,groupName,roomKey,roomType,timestamp,isOwner,
+        enqueue({key,eventId,messageId,selfId,senderId,senderName,groupId,groupName,roomKey,roomType,timestamp,ingressAt,isOwner,
           directed,at,replyToSelf,addressedName,simulated,text:'',textTruncated:true,...(event.longRef?{longRef:event.longRef}:{})});
       }
     }
@@ -1208,6 +1210,7 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
     const parsed = parseEvent(raw);
     if (!parsed) return;
     const {event, segments,boundedText} = parsed;
+    event.ingressAt=Date.now();
     if (event.messageId) {
       const key = `${event.selfId}|${event.roomKey}|${event.messageId}`;
       if (seen.has(key)||recalled.has(key)) return;
@@ -1228,8 +1231,12 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
     if (inboundCount >= preprocessLimit) return;
     const lane = fast ? event.roomKey + '/text' : event.roomKey;
     inboundCount++;
-    const current = (inboundLanes.get(lane) || Promise.resolve()).catch(() => {}).then(async () => {
-      if (!client.isCurrent(socket)) return;
+    let release;
+    const reset=new Promise(resolve=>{release=resolve;});
+    const active={event,release};
+    inboundActive.add(active);
+    const work = (inboundLanes.get(lane) || Promise.resolve()).catch(() => {}).then(async () => {
+      if (staleIngress(event)||!client.isCurrent(socket)) return;
       if (event.groupId && (!config.groupPolicies[event.groupId] || config.groupPolicies[event.groupId].mode === 'ignore')) return;
       if (!event.groupId && !maySend({roomType: 'private', id: event.senderId})) return;
       const previous=sessions.rooms.get(event.roomKey)?.messages.findLast(row=>row.direction==='in'&&!row.simulated);
@@ -1239,7 +1246,7 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
         !incomplete(event) && event.replyToId ? resolveQuote(event, socket, deadline) : undefined,
         !incomplete(event) && media ? enrichMedia(event, segments, socket, deadline) : undefined
       ]);
-      if (!client.isCurrent(socket) || client.runtime.selfId !== event.selfId) return;
+      if (staleIngress(event)||!client.isCurrent(socket)||client.runtime.selfId!==event.selfId) return;
       if (event.replyToId) {
         event.replyToSelf = quote?.senderId === event.selfId;
         if (quote?.textTruncated) {
@@ -1291,8 +1298,10 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
       }
       rememberInbound(event, deliver && reserveInboxSlot(event));
     });
+    const current=Promise.race([work,reset]);
     inboundLanes.set(lane, current);
     return current.finally(() => {
+      inboundActive.delete(active);
       inboundCount--;
       if (inboundLanes.get(lane) === current) inboundLanes.delete(lane);
     });
@@ -1532,6 +1541,7 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
           throw definite('闲聊群主动冒泡的发送条件已变化。');
         }
       }
+      assertLiveIngress(input);
       markDispatched();
       const observeLateAck = /^send_(?:group|private)_(?:forward_)?msg$/.test(action);
       return client.api(action, {...target, ...params}, timeout, socket, observeLateAck ? decision => {
@@ -1797,6 +1807,7 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
         throw invalid('表情目标策略或 OneBot 连接已变化。');
       }
       if (input.quietSensitive && inQuietHours(Date.now(),config.life.quietStartHour,config.life.quietEndHour)) throw definite('已进入免打扰时段');
+      assertLiveIngress(input);
       await client.api('set_msg_emoji_like', {message_id: Number(id), emoji_id: emojiId, set}, 10_000, socket);
     }
     if (!room) throw invalid('请指定表情目标会话。');
@@ -1806,8 +1817,21 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
     return {ok: true, messageId: id, emojiId};
   }
 
+  function assertLiveIngress(input){
+    if(!Number.isSafeInteger(input.ingressAt))return;
+    const {ingressSelfId:selfId,groupId,userId,ingressAt}=input;
+    const roomKey=groupId?'group:'+groupId:'private:'+userId;
+    if(selfId!==client.runtime.selfId||staleIngress({selfId,roomKey,ingressAt})){
+      const err=fault('IM_LANE_RESET');
+      err.rpcData={...err.rpcData,notSent:true};
+      throw err;
+    }
+  }
   function queueOutbound(operation, input) {
-    const next = outbound.then(() => operation(input));
+    const next = outbound.then(()=>{
+      assertLiveIngress(input);
+      return operation(input);
+    });
     outbound = next.catch(() => {});
     return next;
   }
@@ -1863,6 +1887,20 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
       inbox.splice(0, rows.length);
       if (rows.length && inbox.length) setImmediate(() => notify('inbox'));
       return rows;
+    },
+    'inbox/reset_room':({selfId,roomKey,before})=>{
+      const room=roomOf(roomKey);
+      if(selfId!==client.runtime.selfId||!Number.isSafeInteger(before)||before<=0||before>Date.now()||
+        (room.roomType==='group'?!['smart','mention'].includes(config.groupPolicies[room.id]?.mode):!maySend(room)))
+        throw fault('PERMISSION_DENIED');
+      const key=ingressKey({selfId,roomKey});
+      inboundResets.set(key,Math.max(before,inboundResets.get(key)??0));
+      let dropped=0;
+      for(let i=inbox.length-1;i>=0;i--){
+        if(ingressKey(inbox[i])===key&&staleIngress(inbox[i])){inbox.splice(i,1);dropped++;}
+      }
+      for(const entry of inboundActive)if(ingressKey(entry.event)===key&&staleIngress(entry.event))entry.release();
+      return {dropped};
     },
     'sessions/list': () => ({sessions: takeRows(summaries(), Infinity, 450 * 1024)}),
     'sessions/messages': ({roomKey, limit, replyContext}) => {

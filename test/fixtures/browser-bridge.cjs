@@ -6,6 +6,7 @@ const root = path.resolve(__dirname, '../..');
 
 function startBrowserBridge(globals) {
   const context = vm.createContext({
+    AbortController,
     ...globals,
     document: {
       createElement: () => ({}),
